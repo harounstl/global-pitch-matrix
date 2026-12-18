@@ -13,10 +13,11 @@ const EAT_OFFSET_HOURS = 3;
 
 function formatEatTime(isoStr) {
   if (!isoStr) return "";
-  const m = isoStr.match(/T(\d{2}:\d{2})/);
-  if (m) return `${m[1]} EAT`;
   const d = new Date(isoStr);
-  if (isNaN(d.getTime())) return isoStr;
+  if (isNaN(d.getTime())) {
+    const m = isoStr.match(/T(\d{2}:\d{2})/);
+    return m ? `${m[1]} EAT` : isoStr;
+  }
   const utcMs = d.getTime() + d.getTimezoneOffset() * 60000;
   const eatDate = new Date(utcMs + EAT_OFFSET_HOURS * 3600000);
   const hh = String(eatDate.getHours()).padStart(2, "0");
