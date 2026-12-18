@@ -3,7 +3,8 @@ Mock data for global football leagues for offline testing without burning API-Fo
 Includes Premier League, LaLiga, Serie A, Bundesliga, Ligue 1, Eredivisie,
 Primeira Liga, Super Lig, NBC Premier League (Tanzania), and more.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import math
 import random
 
 MATCHUPS = [
@@ -27,7 +28,6 @@ MATCHUPS = [
 
 def _poisson_goals(lam: float, rng: random.Random) -> int:
     """Simple Knuth Poisson sampler for realistic football goal counts."""
-    import math
     L = math.exp(-max(0.15, lam))
     k = 0
     p = 1.0
@@ -46,15 +46,16 @@ def _gen_halves(avg_goals: float, rng: random.Random):
 
 def generate_mock_games():
     rng = random.Random(2026)
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     today_str = now.strftime("%Y-%m-%d")
+    now_iso = now.isoformat().replace("+00:00", "Z")
     games = []
     gid = 800001
 
     for idx, (hid, hname, aid, aname, lid, lname, country, avg_g) in enumerate(MATCHUPS):
         # 5 H2H meetings
         for h_idx in range(5):
-            dt = (now - timedelta(days=45 + h_idx * 55)).strftime("%Y-%m-%dT18:00:00Z")
+            dt = (now - timedelta(days=45 + h_idx * 55)).strftime("%Y-%m-%dT18:00:00+00:00")
             if h_idx % 2 == 0:
                 hq1, hq2, hq3, hq4, hot, htot = _gen_halves(avg_g + 0.25, rng)
                 aq1, aq2, aq3, aq4, aot, atot = _gen_halves(avg_g - 0.25, rng)
@@ -81,12 +82,13 @@ def generate_mock_games():
                 "home_ot": hot, "home_total": htot,
                 "away_q1": aq1, "away_q2": aq2, "away_q3": aq3, "away_q4": aq4,
                 "away_ot": aot, "away_total": atot,
+                "updated_at": now_iso,
             })
             gid += 1
 
         # 8 recent games for Home team
         for r_idx in range(8):
-            dt = (now - timedelta(days=4 + r_idx * 6)).strftime("%Y-%m-%dT16:00:00Z")
+            dt = (now - timedelta(days=4 + r_idx * 6)).strftime("%Y-%m-%dT16:00:00+00:00")
             hq1, hq2, hq3, hq4, hot, htot = _gen_halves(avg_g + 0.30, rng)
             aq1, aq2, aq3, aq4, aot, atot = _gen_halves(max(0.7, avg_g - 0.45), rng)
             if country in ("Tanzania", "Norway") and r_idx == 4:
@@ -108,12 +110,13 @@ def generate_mock_games():
                 "home_ot": hot, "home_total": htot,
                 "away_q1": aq1, "away_q2": aq2, "away_q3": aq3, "away_q4": aq4,
                 "away_ot": aot, "away_total": atot,
+                "updated_at": now_iso,
             })
             gid += 1
 
         # 8 recent games for Away team
         for r_idx in range(8):
-            dt = (now - timedelta(days=5 + r_idx * 6)).strftime("%Y-%m-%dT17:30:00Z")
+            dt = (now - timedelta(days=5 + r_idx * 6)).strftime("%Y-%m-%dT17:30:00+00:00")
             hq1, hq2, hq3, hq4, hot, htot = _gen_halves(avg_g + 0.10, rng)
             aq1, aq2, aq3, aq4, aot, atot = _gen_halves(max(0.7, avg_g - 0.25), rng)
             games.append({
@@ -133,6 +136,7 @@ def generate_mock_games():
                 "home_ot": hot, "home_total": htot,
                 "away_q1": aq1, "away_q2": aq2, "away_q3": aq3, "away_q4": aq4,
                 "away_ot": aot, "away_total": atot,
+                "updated_at": now_iso,
             })
             gid += 1
 
@@ -154,7 +158,7 @@ def generate_mock_games():
             "league_name": lname,
             "country": country,
             "season": "2026",
-            "game_date": f"{today_str}T{14 + (idx % 8):02d}:00:00Z",
+            "game_date": f"{today_str}T{14 + (idx % 8):02d}:00:00+00:00",
             "status_short": status_short,
             "status_long": status_long,
             "home_team_id": hid,
@@ -165,6 +169,7 @@ def generate_mock_games():
             "home_ot": hot, "home_total": htot,
             "away_q1": aq1, "away_q2": aq2, "away_q3": aq3, "away_q4": aq4,
             "away_ot": aot, "away_total": atot,
+            "updated_at": now_iso,
         })
         gid += 1
 
