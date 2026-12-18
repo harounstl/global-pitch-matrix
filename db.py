@@ -5,6 +5,11 @@ from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent / "pitch_matrix.db"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_SCHEMA = re.sub(
+    r"[^a-zA-Z0-9_]",
+    "",
+    os.getenv("DB_SCHEMA", "pitch_matrix").strip(),
+) or "pitch_matrix"
 
 
 def _adapt_sql(sql: str, is_postgres: bool) -> str:
@@ -47,9 +52,10 @@ class _CursorWrapper:
 
 
 class _ConnWrapper:
-    def __init__(self, conn, is_postgres: bool):
+    def __init__(self, conn, is_postgres: bool, schema: str = "pitch_matrix"):
         self._conn = conn
         self.is_postgres = is_postgres
+        self.schema = schema
         if not is_postgres:
             self._conn.row_factory = sqlite3.Row
 
@@ -72,18 +78,27 @@ class _ConnWrapper:
         self._conn.close()
 
 
+def _apply_postgres_schema(conn, schema: str):
+    cur = conn.cursor()
+    cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+    cur.execute(f'SET search_path TO "{schema}", public')
+    conn.commit()
+
+
 def get_conn():
     if DATABASE_URL:
         try:
             import psycopg
             conn = psycopg.connect(DATABASE_URL)
-            return _ConnWrapper(conn, True)
+            _apply_postgres_schema(conn, DB_SCHEMA)
+            return _ConnWrapper(conn, True, DB_SCHEMA)
         except ImportError:
             import psycopg2
             conn = psycopg2.connect(DATABASE_URL)
-            return _ConnWrapper(conn, True)
+            _apply_postgres_schema(conn, DB_SCHEMA)
+            return _ConnWrapper(conn, True, DB_SCHEMA)
     conn = sqlite3.connect(DB_PATH)
-    return _ConnWrapper(conn, False)
+    return _ConnWrapper(conn, False, DB_SCHEMA)
 
 
 def init_db():
