@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent / "pitch_matrix.db"
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_URL = os.getenv("https://gmrepginoqkynnwpqcnb.supabase.co", "").strip()
 DB_SCHEMA = re.sub(
     r"[^a-zA-Z0-9_]",
     "",
