@@ -94,7 +94,8 @@ def get_team_last3_record(conn, league_id, team_id, game_date: str | None, allow
     if not team_id:
         return None
     season = _season_for_date(game_date)
-    cache_key = f"team_l3:{league_id}:{team_id}:{season}"
+    cutoff = (game_date or "9999-12-31")[:10]
+    cache_key = f"team_l3:{league_id}:{team_id}:{season}:{cutoff}"
     cached = _read_cache(conn, cache_key)
     if cached is not None:
         return cached
