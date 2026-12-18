@@ -3,7 +3,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "hoops_matrix.db"
+DB_PATH = Path(__file__).resolve().parent / "pitch_matrix.db"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 
@@ -64,6 +64,9 @@ class _ConnWrapper:
 
     def commit(self):
         self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
 
     def close(self):
         self._conn.close()
@@ -169,6 +172,8 @@ def init_db():
             h1_conf REAL,
             ft_line REAL,
             ft_pick TEXT,
+            home_potential_ft_over TEXT,
+            away_potential_ft_over TEXT,
             ft_conf REAL,
             matrix_index REAL,
             prob_1 INTEGER,
@@ -182,7 +187,16 @@ def init_db():
             ft_result TEXT DEFAULT 'PENDING',
             status_short TEXT DEFAULT 'NS',
             captured_at TEXT,
-            settled_at TEXT
+            settled_at TEXT,
+            remarks TEXT
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS remarks_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            fetched_at TEXT NOT NULL
         )
     """)
 
