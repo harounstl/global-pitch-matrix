@@ -46,7 +46,6 @@ def _norm_cdf(x: float, mean: float = 0.0, std: float = 1.0) -> float:
 
 
 def _over_line(projected_total: float, cushion: float = 0.45, min_line: float = 0.5) -> float:
-    """Produces standard .5 football goal lines: 0.5, 1.5, 2.5, 3.5, etc."""
     raw = projected_total - cushion
     line = math.floor(raw) + 0.5
     return max(min_line, line)
@@ -277,7 +276,6 @@ def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_p
     raw_index = ((ft_h_proj - ft_a_proj) * 6.2) + ((h_form - a_form) * 0.85)
     matrix_index = round(max(-45.0, min(45.0, raw_index)), 2)
 
-    # Football 1 / X / 2 probability model (draws peak ~31% in tight games, drop in mismatches)
     goal_diff = ft_h_proj - ft_a_proj
     p_x = int(round(max(16.0, min(33.0, 31.0 - abs(goal_diff) * 7.5))))
     p_home_raw = _norm_cdf(goal_diff, mean=0.0, std=1.15)
@@ -361,6 +359,13 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
 
 
 def _ensure_ledger_columns(conn):
+    if getattr(conn, "is_postgres", False):
+        for col_name in ("home_potential_ft_over", "away_potential_ft_over", "remarks"):
+            conn.execute(
+                f"ALTER TABLE prediction_ledger ADD COLUMN IF NOT EXISTS {col_name} TEXT"
+            )
+        return
+
     cols = {row[1] for row in conn.execute("PRAGMA table_info(prediction_ledger)").fetchall()}
     for col_name in ("home_potential_ft_over", "away_potential_ft_over", "remarks"):
         if col_name not in cols:
@@ -383,7 +388,10 @@ def _sync_ledger(conn, rows_to_sync: list):
         )
         remark = r.get("remarks") or ""
 
-        existing = conn.execute("SELECT game_id, ft_result FROM prediction_ledger WHERE game_id = ?", (r["game_id"],)).fetchone()
+        existing = conn.execute(
+            "SELECT game_id, ft_result FROM prediction_ledger WHERE game_id = ?",
+            (r["game_id"],),
+        ).fetchone()
         if not existing:
             conn.execute(
                 """
@@ -470,111 +478,116 @@ def _sync_ledger(conn, rows_to_sync: list):
 def compute_predictions() -> list:
     init_db()
     conn = get_conn()
-    fixtures = conn.execute("SELECT * FROM games WHERE status_short != 'FT' ORDER BY game_date ASC").fetchall()
-    allow_api = os.getenv("REMARKS_API_LOOKUP", "0") == "1"
+    try:
+        fixtures = conn.execute("SELECT * FROM games WHERE status_short != 'FT' ORDER BY game_date ASC").fetchall()
+        allow_api = os.getenv("REMARKS_API_LOOKUP", "0") == "1"
 
-    history_backed, seeded_rows, ledger_candidates = [], [], []
-    for f in fixtures:
-        if is_women_fixture(f["league_name"], f["home_team_name"], f["away_team_name"], f["league_id"]):
-            continue
+        history_backed, seeded_rows, ledger_candidates = [], [], []
+        for f in fixtures:
+            if is_women_fixture(f["league_name"], f["home_team_name"], f["away_team_name"], f["league_id"]):
+                continue
 
-        hid, aid = f["home_team_id"], f["away_team_id"]
-        h8 = _team_recent(conn, hid, f["game_date"], limit=8)
-        a8 = _team_recent(conn, aid, f["game_date"], limit=8)
-        h2h = _h2h_last5(conn, hid, aid, f["game_date"])
-        has_full_history = h8["n"] >= MIN_HISTORY_MATCHES and a8["n"] >= MIN_HISTORY_MATCHES
-        w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
-        ft_h_proj = _project_side_ft(h8["ft_for"][:5], a8["ft_ag"][:5], h2h["ft_h"], True, w_h2h)
-        ft_a_proj = _project_side_ft(a8["ft_for"][:5], h8["ft_ag"][:5], h2h["ft_a"], False, w_h2h)
+            hid, aid = f["home_team_id"], f["away_team_id"]
+            h8 = _team_recent(conn, hid, f["game_date"], limit=8)
+            a8 = _team_recent(conn, aid, f["game_date"], limit=8)
+            h2h = _h2h_last5(conn, hid, aid, f["game_date"])
+            has_full_history = h8["n"] >= MIN_HISTORY_MATCHES and a8["n"] >= MIN_HISTORY_MATCHES
+            w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
+            ft_h_proj = _project_side_ft(h8["ft_for"][:5], a8["ft_ag"][:5], h2h["ft_h"], True, w_h2h)
+            ft_a_proj = _project_side_ft(a8["ft_for"][:5], h8["ft_ag"][:5], h2h["ft_a"], False, w_h2h)
 
-        if not has_full_history or ft_h_proj is None or ft_a_proj is None:
-            seeded_metrics = _seeded_prematch_metrics(conn, f, h8, a8, h2h)
+            if not has_full_history or ft_h_proj is None or ft_a_proj is None:
+                seeded_metrics = _seeded_prematch_metrics(conn, f, h8, a8, h2h)
+                row = {
+                    "game_id": f["game_id"], "league_id": f["league_id"],
+                    "league_name": f["league_name"], "country": f["country"],
+                    "home_team_id": hid, "away_team_id": aid,
+                    "home_team": f["home_team_name"], "away_team": f["away_team_name"],
+                    "game_date": f["game_date"], "status_short": f["status_short"],
+                    "rank_tier": "PREMATCH", **seeded_metrics,
+                }
+                gate = evaluate_fixture_gate(
+                    conn, row, row["home_potential_ft_over"], row["away_potential_ft_over"], allow_api_lookup=allow_api
+                )
+                row["blocked"] = gate["blocked"]
+                row["remarks"] = gate["remarks"]
+                ledger_candidates.append(row)
+                if not gate["blocked"]:
+                    seeded_rows.append(row)
+                continue
+
+            ft_total = round(ft_h_proj + ft_a_proj, 2)
+            ft_line = _over_line(ft_total, cushion=0.50, min_line=1.5)
+            ft_conf = _over_confidence(ft_total, ft_line, (_std(h8["ft_for"][:5]) + _std(a8["ft_ag"][:5])) / 2.0, min(h8["n"], a8["n"]), 14.0)
+            h1_available = int(len(h8["h1_for"][:5]) >= 3 and len(a8["h1_for"][:5]) >= 3)
+            h1_total = round(ft_total * 0.45, 2)
+            h1_line = _over_line(h1_total, cushion=0.30 if h1_available else 0.40, min_line=0.5)
+            h1_conf = round(max(45.0, ft_conf - 6.0), 1)
+            matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
+            home_pot = compute_side_potential_ft_over(ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_1"], matrix_metrics["prob_2"], True)
+            away_pot = compute_side_potential_ft_over(ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_2"], matrix_metrics["prob_1"], False)
+
             row = {
                 "game_id": f["game_id"], "league_id": f["league_id"],
                 "league_name": f["league_name"], "country": f["country"],
                 "home_team_id": hid, "away_team_id": aid,
                 "home_team": f["home_team_name"], "away_team": f["away_team_name"],
                 "game_date": f["game_date"], "status_short": f["status_short"],
-                "rank_tier": "PREMATCH", **seeded_metrics,
+                "h1_home_proj": round(ft_h_proj * 0.45, 2), "h1_away_proj": round(ft_a_proj * 0.45, 2),
+                "h1_total_proj": h1_total, "h1_line": h1_line, "h1_pick": f"Over {h1_line:.1f} (1H)",
+                "h1_conf": h1_conf, "h1_available": h1_available,
+                "ft_home_proj": round(ft_h_proj, 2), "ft_away_proj": round(ft_a_proj, 2),
+                "ft_total_proj": ft_total, "ft_line": ft_line,
+                "ft_pick": f"Over {ft_line:.1f} (90m)", "ft_conf": ft_conf,
+                "overall_conf": round(0.45 * h1_conf + 0.55 * ft_conf, 1),
+                "home_potential_ft_over": home_pot, "away_potential_ft_over": away_pot,
+                "h2h_sample": h2h["n"], "home_last5_sample": min(5, h8["n"]), "away_last5_sample": min(5, a8["n"]),
+                **matrix_metrics,
             }
-            gate = evaluate_fixture_gate(
-                conn, row, row["home_potential_ft_over"], row["away_potential_ft_over"], allow_api_lookup=allow_api
-            )
+            gate = evaluate_fixture_gate(conn, row, home_pot, away_pot, allow_api_lookup=allow_api)
             row["blocked"] = gate["blocked"]
             row["remarks"] = gate["remarks"]
             ledger_candidates.append(row)
             if not gate["blocked"]:
-                seeded_rows.append(row)
-            continue
+                history_backed.append(row)
 
-        ft_total = round(ft_h_proj + ft_a_proj, 2)
-        ft_line = _over_line(ft_total, cushion=0.50, min_line=1.5)
-        ft_conf = _over_confidence(ft_total, ft_line, (_std(h8["ft_for"][:5]) + _std(a8["ft_ag"][:5])) / 2.0, min(h8["n"], a8["n"]), 14.0)
-        h1_available = int(len(h8["h1_for"][:5]) >= 3 and len(a8["h1_for"][:5]) >= 3)
-        h1_total = round(ft_total * 0.45, 2)
-        h1_line = _over_line(h1_total, cushion=0.30 if h1_available else 0.40, min_line=0.5)
-        h1_conf = round(max(45.0, ft_conf - 6.0), 1)
-        matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
-        home_pot = compute_side_potential_ft_over(ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_1"], matrix_metrics["prob_2"], True)
-        away_pot = compute_side_potential_ft_over(ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_2"], matrix_metrics["prob_1"], False)
+        history_backed.sort(key=lambda x: x["overall_conf"], reverse=True)
+        for idx, r in enumerate(history_backed):
+            r["rank_tier"] = "TOP_5" if idx < 5 else ("TOP_10" if idx < 10 else "OVERALL")
 
-        row = {
-            "game_id": f["game_id"], "league_id": f["league_id"],
-            "league_name": f["league_name"], "country": f["country"],
-            "home_team_id": hid, "away_team_id": aid,
-            "home_team": f["home_team_name"], "away_team": f["away_team_name"],
-            "game_date": f["game_date"], "status_short": f["status_short"],
-            "h1_home_proj": round(ft_h_proj * 0.45, 2), "h1_away_proj": round(ft_a_proj * 0.45, 2),
-            "h1_total_proj": h1_total, "h1_line": h1_line, "h1_pick": f"Over {h1_line:.1f} (1H)",
-            "h1_conf": h1_conf, "h1_available": h1_available,
-            "ft_home_proj": round(ft_h_proj, 2), "ft_away_proj": round(ft_a_proj, 2),
-            "ft_total_proj": ft_total, "ft_line": ft_line,
-            "ft_pick": f"Over {ft_line:.1f} (90m)", "ft_conf": ft_conf,
-            "overall_conf": round(0.45 * h1_conf + 0.55 * ft_conf, 1),
-            "home_potential_ft_over": home_pot, "away_potential_ft_over": away_pot,
-            "h2h_sample": h2h["n"], "home_last5_sample": min(5, h8["n"]), "away_last5_sample": min(5, a8["n"]),
-            **matrix_metrics,
-        }
-        gate = evaluate_fixture_gate(conn, row, home_pot, away_pot, allow_api_lookup=allow_api)
-        row["blocked"] = gate["blocked"]
-        row["remarks"] = gate["remarks"]
-        ledger_candidates.append(row)
-        if not gate["blocked"]:
-            history_backed.append(row)
-
-    history_backed.sort(key=lambda x: x["overall_conf"], reverse=True)
-    for idx, r in enumerate(history_backed):
-        r["rank_tier"] = "TOP_5" if idx < 5 else ("TOP_10" if idx < 10 else "OVERALL")
-
-    results = history_backed + seeded_rows
-    conn.execute("DELETE FROM predictions")
-    if results:
-        conn.executemany(
-            """
-            INSERT INTO predictions (
-                game_id, league_name, country, home_team, away_team, game_date, status_short,
-                h1_home_proj, h1_away_proj, h1_total_proj, h1_line, h1_pick, h1_conf, h1_available,
-                ft_home_proj, ft_away_proj, ft_total_proj, ft_line, ft_pick, ft_conf,
-                overall_conf, matrix_index, prob_1, prob_x, prob_2,
-                calc_form_home, calc_form_away, team_power_home, team_power_away,
-                total_line_default, home_line_default, away_line_default,
-                h2h_sample, home_last5_sample, away_last5_sample, rank_tier
-            ) VALUES (
-                :game_id, :league_name, :country, :home_team, :away_team, :game_date, :status_short,
-                :h1_home_proj, :h1_away_proj, :h1_total_proj, :h1_line, :h1_pick, :h1_conf, :h1_available,
-                :ft_home_proj, :ft_away_proj, :ft_total_proj, :ft_line, :ft_pick, :ft_conf,
-                :overall_conf, :matrix_index, :prob_1, :prob_x, :prob_2,
-                :calc_form_home, :calc_form_away, :team_power_home, :team_power_away,
-                :total_line_default, :home_line_default, :away_line_default,
-                :h2h_sample, :home_last5_sample, :away_last5_sample, :rank_tier
+        results = history_backed + seeded_rows
+        conn.execute("DELETE FROM predictions")
+        if results:
+            conn.executemany(
+                """
+                INSERT INTO predictions (
+                    game_id, league_name, country, home_team, away_team, game_date, status_short,
+                    h1_home_proj, h1_away_proj, h1_total_proj, h1_line, h1_pick, h1_conf, h1_available,
+                    ft_home_proj, ft_away_proj, ft_total_proj, ft_line, ft_pick, ft_conf,
+                    overall_conf, matrix_index, prob_1, prob_x, prob_2,
+                    calc_form_home, calc_form_away, team_power_home, team_power_away,
+                    total_line_default, home_line_default, away_line_default,
+                    h2h_sample, home_last5_sample, away_last5_sample, rank_tier
+                ) VALUES (
+                    :game_id, :league_name, :country, :home_team, :away_team, :game_date, :status_short,
+                    :h1_home_proj, :h1_away_proj, :h1_total_proj, :h1_line, :h1_pick, :h1_conf, :h1_available,
+                    :ft_home_proj, :ft_away_proj, :ft_total_proj, :ft_line, :ft_pick, :ft_conf,
+                    :overall_conf, :matrix_index, :prob_1, :prob_x, :prob_2,
+                    :calc_form_home, :calc_form_away, :team_power_home, :team_power_away,
+                    :total_line_default, :home_line_default, :away_line_default,
+                    :h2h_sample, :home_last5_sample, :away_last5_sample, :rank_tier
+                )
+                """,
+                results,
             )
-            """,
-            results,
-        )
-    _sync_ledger(conn, ledger_candidates)
-    conn.commit()
-    conn.close()
-    return results
+        _sync_ledger(conn, ledger_candidates)
+        conn.commit()
+        return results
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_match_detail(game_id: int) -> dict | None:
