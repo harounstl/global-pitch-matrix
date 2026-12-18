@@ -1,11 +1,11 @@
 """
 Real-time & scheduled data fetcher for API-SPORTS Football v3.
 Filters out youth, reserve, and club friendly clutter to keep daily slates clean.
-Falls back cleanly to offline mock data if API_SPORTS_KEY is missing,
-USE_MOCK_DATA=true, or quota/network errors occur.
+Normalizes stored game_date timestamps to UTC ISO-8601 (+00:00) for consistent
+chronological ordering across SQLite and Supabase Postgres.
 """
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
@@ -20,8 +20,7 @@ API_BASE = "https://api-sports.io"
 API_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "true").lower() in ("1", "true", "yes")
 
-EXCLUDED_COUNTRIES = set()  # Add country names in lowercase if you want to exclude specific regions
-
+EXCLUDED_COUNTRIES = set()
 EXCLUDED_LEAGUE_IDS = set()
 EXCLUDED_LEAGUE_KEYWORDS = (
     "u17",
@@ -54,15 +53,15 @@ def is_excluded_league(league_id: int, league_name: str, country: str = "") -> b
     return False
 
 
-def _to_eat_iso(raw_date: str) -> str:
+def _to_utc_iso(raw_date: str) -> str:
     if not raw_date:
         return ""
     try:
         normalized = raw_date.replace("Z", "+00:00")
         dt = datetime.fromisoformat(normalized)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=ZoneInfo("UTC"))
-        return dt.astimezone(EAT_TZ).isoformat()
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
     except ValueError:
         return raw_date
 
@@ -78,20 +77,17 @@ def _parse_api_game(item: dict) -> dict:
     et = score.get("extratime", {})
     status = fixture.get("status", {})
 
-    # Use 90-minute fulltime score if available; fallback to goals
     home_ft = ft.get("home") if ft.get("home") is not None else goals.get("home")
     away_ft = ft.get("away") if ft.get("away") is not None else goals.get("away")
 
-    # Map Halftime into q1 (and 0 into q2) so existing db.py columns work seamlessly
     home_ht = ht.get("home")
     away_ht = ht.get("away")
     home_2h = (home_ft - home_ht) if (home_ft is not None and home_ht is not None) else None
     away_2h = (away_ft - away_ht) if (away_ft is not None and away_ht is not None) else None
 
-    home_et = (et.get("home") or 0)
-    away_et = (et.get("away") or 0)
+    home_et = et.get("home") or 0
+    away_et = et.get("away") or 0
 
-    # Normalize finished statuses ('FT', 'AET', 'PEN') to 'FT' for engine consistency
     raw_short = status.get("short", "NS")
     norm_short = "FT" if raw_short in ("FT", "AET", "PEN") else raw_short
 
@@ -101,7 +97,7 @@ def _parse_api_game(item: dict) -> dict:
         "league_name": league.get("name", "Unknown"),
         "country": league.get("country", ""),
         "season": str(league.get("season", "")),
-        "game_date": _to_eat_iso(fixture.get("date", "")),
+        "game_date": _to_utc_iso(fixture.get("date", "")),
         "status_short": norm_short,
         "status_long": status.get("long", "Not Started"),
         "home_team_id": teams["home"]["id"],
@@ -120,6 +116,7 @@ def _parse_api_game(item: dict) -> dict:
         "away_q4": 0 if away_2h is not None else None,
         "away_ot": away_et,
         "away_total": away_ft,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
