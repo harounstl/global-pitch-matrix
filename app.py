@@ -11,7 +11,7 @@ from engine import compute_predictions, compute_side_potential_ft_over, get_matc
 from fetcher import sync_all
 from filters import is_women_fixture
 
-app = FastAPI(title="Global Hoops Matrix")
+app = FastAPI(title="Global Pitch Matrix")
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -33,6 +33,7 @@ def on_startup():
     if count == 0:
         try:
             sync_all()
+            compute_predictions()
         except Exception as exc:
             print(f"Initial sync skipped/failed on startup: {exc}")
     else:
@@ -97,12 +98,6 @@ def api_predictions(
         )
         items.append(item)
 
-    tier_upper = (tier or "OVERALL").upper()
-    if tier_upper == "TOP_5":
-        items = items[:5]
-    elif tier_upper == "TOP_10":
-        items = items[:10]
-
     query_str = (q or "").strip().lower()
     if query_str:
         items = [
@@ -120,6 +115,12 @@ def api_predictions(
         items.sort(key=lambda x: x.get("ft_conf") or 0, reverse=True)
     else:
         items.sort(key=lambda x: x.get("overall_conf") or 0, reverse=True)
+
+    tier_upper = (tier or "OVERALL").upper()
+    if tier_upper == "TOP_5":
+        items = items[:5]
+    elif tier_upper == "TOP_10":
+        items = items[:10]
     return items
 
 
@@ -203,5 +204,10 @@ def export_ledger(include_blocked: bool = Query(default=False)):
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=hoops_matrix_ledger.csv"},
+        headers={"Content-Disposition": "attachment; filename=pitch_matrix_ledger.csv"},
     )
+
+
+@app.get("/api/ledger/csv")
+def api_ledger_csv(include_blocked: bool = Query(default=False)):
+    return export_ledger(include_blocked=include_blocked)
