@@ -1,8 +1,9 @@
 """
 Real-time & scheduled data fetcher for API-SPORTS Football v3.
-Filters out youth, reserve, and club friendly clutter to keep daily slates clean.
+Filters out youth, reserve, club friendly, women's, and restricted country (Japan, Australia) clutter.
 Normalizes stored game_date timestamps to UTC ISO-8601 (+00:00) for consistent
 chronological ordering across SQLite and Supabase Postgres.
+Triggers immediate matrix evaluation and ledger capture right after sync.
 """
 import os
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ import requests
 from dotenv import load_dotenv
 
 from db import init_db, upsert_game
+from filters import is_blocked_country, is_restricted_fixture
 from mock_data import generate_mock_games
 
 load_dotenv()
@@ -24,7 +26,7 @@ API_BASE = (
 API_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
 
-EXCLUDED_COUNTRIES = set()
+EXCLUDED_COUNTRIES = {"japan", "australia"}
 EXCLUDED_LEAGUE_IDS = set()
 EXCLUDED_LEAGUE_KEYWORDS = (
     "u17",
@@ -49,7 +51,7 @@ def is_excluded_league(league_id: int, league_name: str, country: str = "") -> b
     if league_id in EXCLUDED_LEAGUE_IDS:
         return True
     c_norm = (country or "").strip().lower()
-    if c_norm in EXCLUDED_COUNTRIES:
+    if c_norm in EXCLUDED_COUNTRIES or is_blocked_country(c_norm):
         return True
     name_l = (league_name or "").strip().lower()
     if any(k in name_l for k in EXCLUDED_LEAGUE_KEYWORDS):
@@ -155,7 +157,16 @@ def fetch_api_games_by_date(date_str: str) -> list:
         c_name = lg.get("country", "")
         if is_excluded_league(lg.get("id"), lg.get("name", ""), c_name):
             continue
-        parsed.append(_parse_api_game(item))
+        game = _parse_api_game(item)
+        if is_restricted_fixture(
+            game.get("country"),
+            game.get("league_name"),
+            game.get("home_team_name"),
+            game.get("away_team_name"),
+            game.get("league_id"),
+        ):
+            continue
+        parsed.append(game)
     return parsed
 
 
@@ -172,7 +183,19 @@ def fetch_api_h2h(home_id: int, away_id: int) -> list:
     resp.raise_for_status()
     data = resp.json()
     _raise_for_api_errors(data)
-    return [_parse_api_game(item) for item in data.get("response", [])]
+    parsed = []
+    for item in data.get("response", []):
+        game = _parse_api_game(item)
+        if is_restricted_fixture(
+            game.get("country"),
+            game.get("league_name"),
+            game.get("home_team_name"),
+            game.get("away_team_name"),
+            game.get("league_id"),
+        ):
+            continue
+        parsed.append(game)
+    return parsed
 
 
 def _target_dates(start_date: str | None = None, days_span: int = 2) -> list[str]:
@@ -183,15 +206,36 @@ def _target_dates(start_date: str | None = None, days_span: int = 2) -> list[str
     return [(base_dt + timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(days_span)]
 
 
+def _capture_matrix_immediately() -> int:
+    from engine import compute_predictions
+    preds = compute_predictions()
+    return len(preds)
+
+
 def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: int = 5) -> dict:
     init_db()
     target_dates = _target_dates(date_str, days_span=days_span)
 
     if USE_MOCK:
-        games = generate_mock_games()
+        games = [
+            g for g in generate_mock_games()
+            if not is_restricted_fixture(
+                g.get("country"),
+                g.get("league_name"),
+                g.get("home_team_name"),
+                g.get("away_team_name"),
+                g.get("league_id"),
+            )
+        ]
         for g in games:
             upsert_game(g)
-        return {"mode": "mock", "dates": target_dates, "games_upserted": len(games)}
+        matrix_captured = _capture_matrix_immediately()
+        return {
+            "mode": "mock",
+            "dates": target_dates,
+            "games_upserted": len(games),
+            "matrix_captured": matrix_captured,
+        }
 
     if not API_KEY:
         raise RuntimeError("USE_MOCK_DATA is false, but API_SPORTS_KEY is missing")
@@ -215,11 +259,13 @@ def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: i
         except Exception:
             continue
 
+    matrix_captured = _capture_matrix_immediately()
     return {
         "mode": "live_api",
         "dates": target_dates,
         "games_upserted": len(all_games),
         "h2h_upserted": h2h_count,
+        "matrix_captured": matrix_captured,
     }
 
 
