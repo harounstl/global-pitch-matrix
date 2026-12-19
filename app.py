@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from db import get_conn, init_db
 from engine import compute_predictions, compute_side_potential_ft_over, get_match_detail
 from fetcher import sync_all
-from filters import is_women_fixture
+from filters import is_restricted_fixture
 
 app = FastAPI(title="Global Pitch Matrix")
 
@@ -33,7 +33,6 @@ def on_startup():
     if count == 0:
         try:
             sync_all()
-            compute_predictions()
         except Exception as exc:
             print(f"Initial sync skipped/failed on startup: {exc}")
     else:
@@ -62,7 +61,9 @@ def api_live():
     conn.close()
     return [
         dict(r) for r in rows
-        if not is_women_fixture(r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"])
+        if not is_restricted_fixture(
+            r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
+        )
     ]
 
 
@@ -84,7 +85,9 @@ def api_predictions(
     items = []
     for r in rows:
         item = dict(r)
-        if is_women_fixture(item.get("league_name"), item.get("home_team"), item.get("away_team")):
+        if is_restricted_fixture(
+            item.get("country"), item.get("league_name"), item.get("home_team"), item.get("away_team")
+        ):
             continue
         remark = ledger_remarks.get(item.get("game_id"), "")
         if _is_blocked_remark(remark):
@@ -136,8 +139,11 @@ def api_match_detail(game_id: int):
 def api_sync():
     try:
         summary = sync_all()
-        preds = compute_predictions()
-        return {"status": "ok", "sync": summary, "predictions_count": len(preds)}
+        return {
+            "status": "ok",
+            "sync": summary,
+            "predictions_count": summary.get("matrix_captured", 0),
+        }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -158,7 +164,9 @@ def api_ledger(
     out = []
     for r in rows:
         row = dict(r)
-        if is_women_fixture(row.get("league_name"), row.get("home_team"), row.get("away_team")):
+        if is_restricted_fixture(
+            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
+        ):
             continue
         if not include_blocked and _is_blocked_remark(row.get("remarks")):
             continue
@@ -186,7 +194,9 @@ def export_ledger(include_blocked: bool = Query(default=False)):
     writer.writeheader()
     for r in rows:
         row = dict(r)
-        if is_women_fixture(row.get("league_name"), row.get("home_team"), row.get("away_team")):
+        if is_restricted_fixture(
+            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
+        ):
             continue
         remark = row.get("remarks") or ""
         if not include_blocked and _is_blocked_remark(remark):
