@@ -16,9 +16,13 @@ from mock_data import generate_mock_games
 load_dotenv()
 
 EAT_TZ = ZoneInfo("Africa/Dar_es_Salaam")
-API_BASE = "https://api-sports.io"
+API_BASE = (
+    os.getenv("API_SPORTS_BASE_URL", "https://v3.football.api-sports.io")
+    .strip()
+    .rstrip("/")
+)
 API_KEY = os.getenv("API_SPORTS_KEY", "").strip()
-USE_MOCK = os.getenv("USE_MOCK_DATA", "true").lower() in ("1", "true", "yes")
+USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
 
 EXCLUDED_COUNTRIES = set()
 EXCLUDED_LEAGUE_IDS = set()
@@ -120,7 +124,20 @@ def _parse_api_game(item: dict) -> dict:
     }
 
 
+def _raise_for_api_errors(data: dict) -> None:
+    errors = data.get("errors")
+    if not errors:
+        return
+    if isinstance(errors, dict):
+        detail = "; ".join(f"{k}: {v}" for k, v in errors.items())
+    else:
+        detail = str(errors)
+    raise RuntimeError(f"API-Sports error: {detail}")
+
+
 def fetch_api_games_by_date(date_str: str) -> list:
+    if not API_KEY:
+        raise RuntimeError("API_SPORTS_KEY is not set")
     headers = {"x-apisports-key": API_KEY}
     resp = requests.get(
         f"{API_BASE}/fixtures",
@@ -130,6 +147,7 @@ def fetch_api_games_by_date(date_str: str) -> list:
     )
     resp.raise_for_status()
     data = resp.json()
+    _raise_for_api_errors(data)
     raw = data.get("response", [])
     parsed = []
     for item in raw:
@@ -142,6 +160,8 @@ def fetch_api_games_by_date(date_str: str) -> list:
 
 
 def fetch_api_h2h(home_id: int, away_id: int) -> list:
+    if not API_KEY:
+        raise RuntimeError("API_SPORTS_KEY is not set")
     headers = {"x-apisports-key": API_KEY}
     resp = requests.get(
         f"{API_BASE}/fixtures/headtohead",
@@ -151,6 +171,7 @@ def fetch_api_h2h(home_id: int, away_id: int) -> list:
     )
     resp.raise_for_status()
     data = resp.json()
+    _raise_for_api_errors(data)
     return [_parse_api_game(item) for item in data.get("response", [])]
 
 
@@ -166,48 +187,40 @@ def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: i
     init_db()
     target_dates = _target_dates(date_str, days_span=days_span)
 
-    if USE_MOCK or not API_KEY:
+    if USE_MOCK:
         games = generate_mock_games()
         for g in games:
             upsert_game(g)
         return {"mode": "mock", "dates": target_dates, "games_upserted": len(games)}
 
-    try:
-        all_games = []
-        seen_ids = set()
-        for d_str in target_dates:
-            for g in fetch_api_games_by_date(d_str):
-                upsert_game(g)
-                if g["game_id"] not in seen_ids:
-                    seen_ids.add(g["game_id"])
-                    all_games.append(g)
+    if not API_KEY:
+        raise RuntimeError("USE_MOCK_DATA is false, but API_SPORTS_KEY is missing")
 
-        h2h_count = 0
-        for g in all_games[:fetch_h2h_limit]:
-            try:
-                h2h_games = fetch_api_h2h(g["home_team_id"], g["away_team_id"])
-                for hg in h2h_games:
-                    upsert_game(hg)
-                    h2h_count += 1
-            except Exception:
-                continue
-
-        return {
-            "mode": "live_api",
-            "dates": target_dates,
-            "games_upserted": len(all_games),
-            "h2h_upserted": h2h_count,
-        }
-    except Exception as exc:
-        games = generate_mock_games()
-        for g in games:
+    all_games = []
+    seen_ids = set()
+    for d_str in target_dates:
+        for g in fetch_api_games_by_date(d_str):
             upsert_game(g)
-        return {
-            "mode": "mock_fallback",
-            "reason": str(exc),
-            "dates": target_dates,
-            "games_upserted": len(games),
-        }
+            if g["game_id"] not in seen_ids:
+                seen_ids.add(g["game_id"])
+                all_games.append(g)
+
+    h2h_count = 0
+    for g in all_games[:fetch_h2h_limit]:
+        try:
+            h2h_games = fetch_api_h2h(g["home_team_id"], g["away_team_id"])
+            for hg in h2h_games:
+                upsert_game(hg)
+                h2h_count += 1
+        except Exception:
+            continue
+
+    return {
+        "mode": "live_api",
+        "dates": target_dates,
+        "games_upserted": len(all_games),
+        "h2h_upserted": h2h_count,
+    }
 
 
 if __name__ == "__main__":
