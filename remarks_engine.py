@@ -5,10 +5,16 @@ import urllib.parse
 import urllib.request
 
 API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
-API_SPORTS_BASE = os.getenv("API_SPORTS_BASE", "https://api-sports.io").rstrip("/")
+API_SPORTS_BASE = os.getenv("API_SPORTS_BASE", "https://v3.football.api-sports.io").rstrip("/")
 CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "18"))
+
+# Strict football matrix thresholds (env-tunable)
 MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-0.85"))
 MAX_MARKET_DISCOUNT = float(os.getenv("MAX_MARKET_DISCOUNT", "-0.5"))
+MIN_DIRECT_WIN_PROB = float(os.getenv("MIN_DIRECT_WIN_PROB", "48.0"))
+MAX_DRAW_PROB = float(os.getenv("MAX_DRAW_PROB", "27.0"))
+MIN_H1_OVER05_PROJ = float(os.getenv("MIN_H1_OVER05_PROJ", "0.95"))
+MIN_FT_OVER25_PROJ = float(os.getenv("MIN_FT_OVER25_PROJ", "2.65"))
 
 
 def _now_utc() -> datetime:
@@ -184,17 +190,28 @@ def evaluate_fixture_gate(
     away_pot: str,
     allow_api_lookup: bool = False,
 ) -> dict:
+    """
+    Strict football matrix gate:
+    1) Over 0.5 HT viability (h1_total_proj >= MIN_H1_OVER05_PROJ)
+    2) 1/2 Direct Win (fav_prob >= MIN_DIRECT_WIN_PROB and prob_x <= MAX_DRAW_PROB)
+    3) Over 2.5 FT viability (ft_total_proj >= MIN_FT_OVER25_PROJ)
+    4) Optional Market-line discount & Last-3 FT form guard
+    """
     idx = float(row.get("matrix_index") or 0.0)
     p1 = float(row.get("prob_1") or 40.0)
+    px = float(row.get("prob_x") or 25.0)
     p2 = float(row.get("prob_2") or 40.0)
-    ft_line = float(row.get("ft_line") or 0.0)
+    h1_total_proj = float(row.get("h1_total_proj") or 0.0)
+    ft_total_proj = float(row.get("ft_total_proj") or 0.0)
+    ft_line = float(row.get("ft_line") or 2.5)
     market_line = row.get("market_line")
     market_line_val = float(market_line) if market_line is not None else None
 
-    favor_home = idx >= 0
+    favor_home = p1 >= p2
+    direct_win_side = "1" if favor_home else "2"
+    fav_prob = p1 if favor_home else p2
     target_pot = home_pot if favor_home else away_pot
     target_line = _parse_line(target_pot) or (ft_line / 2.0)
-    fav_prob = p1 if favor_home else p2
 
     h_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), allow_api_lookup)
     a_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), allow_api_lookup)
@@ -203,12 +220,31 @@ def evaluate_fixture_gate(
     reasons = []
     blocked = False
 
+    # 1. Over 0.5 HT check
+    if h1_total_proj < MIN_H1_OVER05_PROJ:
+        blocked = True
+        reasons.append(f"h1_low({h1_total_proj:.2f})")
+
+    # 2. Direct Win (1/2) check
+    if fav_prob < MIN_DIRECT_WIN_PROB:
+        blocked = True
+        reasons.append(f"weak_direct_win({direct_win_side}:{fav_prob:.0f}%)")
+    if px > MAX_DRAW_PROB:
+        blocked = True
+        reasons.append(f"draw_risk(X:{px:.0f}%)")
+
+    # 3. Over 2.5 FT check
+    if ft_total_proj < MIN_FT_OVER25_PROJ:
+        blocked = True
+        reasons.append(f"ft_low({ft_total_proj:.2f})")
+
+    # 4. Market discount check (if market_line exists)
     market_tag = "NO_MKT"
     if market_line_val is not None:
         gap = round(market_line_val - target_line, 2)
         if gap <= MAX_MARKET_DISCOUNT:
             market_tag = f"MKT_DISCOUNT({gap:+.2f})"
-            if fav_prob < 52:
+            if fav_prob < 55:
                 blocked = True
                 reasons.append("market_discount_low_prob")
         elif gap >= 0.5:
@@ -216,6 +252,7 @@ def evaluate_fixture_gate(
         else:
             market_tag = f"MKT_ALIGNED({gap:+.2f})"
 
+    # 5. Last-3 FT form check
     l3_tag = "L3_NONE"
     if target_l3 and target_l3.get("n", 0) > 0:
         l3_avg = float(target_l3["avg_for"])
@@ -224,19 +261,20 @@ def evaluate_fixture_gate(
         if l3_gap <= MIN_LAST3_GAP_MARGIN:
             blocked = True
             reasons.append("last3_below_target")
-    elif market_line_val is None and fav_prob < 46:
-        blocked = True
-        reasons.append("no_l3_weak_edge")
 
     decision = "BLOCKED" if blocked else "KEEP"
     side_label = "HOME" if favor_home else "AWAY"
-    tier = "STRONG_HOME" if (favor_home and idx >= 5.5 and p1 >= 52) else (
-        "STRONG_AWAY" if (not favor_home and idx <= -5.5 and p2 >= 50) else "MATRIX_LEAN"
-    )
-
-    reason_str = ",".join(reasons) if reasons else "passed_gate"
+    tier = "MATRIX_12_O25" if not blocked else "SKIP_MATRIX"
+    reason_str = ",".join(reasons) if reasons else "passed_05HT_12_25FT"
     remark = (
-        f"{decision}[{tier}/{side_label}] | IDX {idx:+.2f} | 1:{p1:.0f}% 2:{p2:.0f}% | "
-        f"Target {target_pot} | {market_tag} | {l3_tag} | {reason_str}"
+        f"{decision}[{tier}/{side_label}] | IDX {idx:+.2f} | "
+        f"DW:{direct_win_side}({fav_prob:.0f}%) X:{px:.0f}% | "
+        f"HT:{h1_total_proj:.2f} FT:{ft_total_proj:.2f} | "
+        f"{market_tag} | {l3_tag} | {reason_str}"
     )
-    return {"blocked": blocked, "decision": decision, "remarks": remark}
+    return {
+        "blocked": blocked,
+        "decision": decision,
+        "direct_win_side": direct_win_side,
+        "remarks": remark,
+    }
