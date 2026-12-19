@@ -1,9 +1,8 @@
 """
-Safe-side Halftime (1H) & Full-Time (90m) Overs prediction engine
-for global football (men's fixtures only; women's competitions blocked).
-Computes INDEX, 1 / X / 2 probabilities, Calculated Form, Team Power,
-side-potential FT Over lines (HOME POTENTIAL FT OVER / AWAY POTENTIAL FT OVER),
-last-3 gate evaluation, capture-time REMARKS, and last-8 match history.
+Safe-side Halftime (1H Over 0.5), Direct Win (1 / 2), and Full-Time (Over 2.5 FT)
+prediction engine for global football (men's only; Japan & Australia blocked).
+Skips fixtures that fail the matrix requirements and captures passing records
+immediately on sync.
 Never treats missing/None half values as 0 goals.
 """
 from datetime import datetime, timezone
@@ -12,7 +11,7 @@ import math
 import os
 
 from db import get_conn, init_db
-from filters import is_women_fixture
+from filters import is_restricted_fixture
 from remarks_engine import evaluate_fixture_gate
 
 HOME_ADV_FT = 0.28
@@ -23,6 +22,10 @@ MIN_HISTORY_MATCHES = 4
 SEED_INDEX_CAP = 12.0
 SEED_PROB_MIN = 12
 SEED_PROB_MAX = 78
+
+# Fixed matrix lines
+FIXED_H1_LINE = 0.5
+FIXED_FT_LINE = 2.5
 
 
 def _now_iso() -> str:
@@ -43,12 +46,6 @@ def _std(vals):
 def _norm_cdf(x: float, mean: float = 0.0, std: float = 1.0) -> float:
     z = (x - mean) / max(std, 1e-6)
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-
-
-def _over_line(projected_total: float, cushion: float = 0.45, min_line: float = 0.5) -> float:
-    raw = projected_total - cushion
-    line = math.floor(raw) + 0.5
-    return max(min_line, line)
 
 
 def _half_step(val: float) -> float:
@@ -97,7 +94,9 @@ def _team_recent(conn, team_id: int, before_date: str, limit: int = 8):
     recent_list = []
 
     for r in rows:
-        if is_women_fixture(r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]):
+        if is_restricted_fixture(
+            r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
+        ):
             continue
         is_home = r["home_team_id"] == team_id
         hq1, hq2, htot = r["home_q1"], r["home_q2"], r["home_total"]
@@ -160,7 +159,9 @@ def _h2h_last5(conn, home_id: int, away_id: int, before_date: str):
     h1_h, h1_a, ft_h, ft_a = [], [], [], []
     n_valid = 0
     for r in rows:
-        if is_women_fixture(r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]):
+        if is_restricted_fixture(
+            r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
+        ):
             continue
         n_valid += 1
         hq1, hq2, htot = r["home_q1"], r["home_q2"], r["home_total"]
@@ -190,7 +191,7 @@ def _h2h_last5(conn, home_id: int, away_id: int, before_date: str):
 def _league_avg_totals(conn, league_id, league_name: str, before_date: str):
     rows = conn.execute(
         """
-        SELECT league_id, league_name, home_team_name, away_team_name, home_total, away_total
+        SELECT country, league_id, league_name, home_team_name, away_team_name, home_total, away_total
         FROM games
         WHERE status_short = 'FT'
           AND game_date < ?
@@ -203,7 +204,9 @@ def _league_avg_totals(conn, league_id, league_name: str, before_date: str):
     ).fetchall()
     valid = [
         r for r in rows
-        if not is_women_fixture(r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"])
+        if not is_restricted_fixture(
+            r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
+        )
     ]
     if not valid:
         return PREMATCH_BASE_GOALS, PREMATCH_BASE_GOALS, 0
@@ -336,21 +339,22 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
     metrics.update({"prob_1": p_1, "prob_x": p_x, "prob_2": p_2})
 
     ft_total = round(ft_h_proj + ft_a_proj, 2)
-    ft_line = _over_line(ft_total, cushion=0.55, min_line=1.5)
+    ft_line = FIXED_FT_LINE
     h1_total = round(ft_total * 0.45, 2)
-    h1_line = _over_line(h1_total, cushion=0.35, min_line=0.5)
+    h1_line = FIXED_H1_LINE
     sample_n = min(h8["n"], a8["n"])
     ft_conf = round(min(68.0, 50.0 + sample_n * 3.5), 1)
     h1_conf = round(max(45.0, ft_conf - 3.0), 1)
 
     home_pot = compute_side_potential_ft_over(ft_line, metrics["matrix_index"], p_1, p_2, is_home=True)
     away_pot = compute_side_potential_ft_over(ft_line, metrics["matrix_index"], p_2, p_1, is_home=False)
+    dw_side = "1" if p_1 >= p_2 else "2"
 
     return {
         "h1_home_proj": round(ft_h_proj * 0.45, 2), "h1_away_proj": round(ft_a_proj * 0.45, 2),
-        "h1_total_proj": h1_total, "h1_line": h1_line, "h1_pick": f"Over {h1_line:.1f} (1H Seed)",
+        "h1_total_proj": h1_total, "h1_line": h1_line, "h1_pick": "Over 0.5 HT",
         "h1_conf": h1_conf, "h1_available": 0, "ft_home_proj": ft_h_proj, "ft_away_proj": ft_a_proj,
-        "ft_total_proj": ft_total, "ft_line": ft_line, "ft_pick": f"Over {ft_line:.1f} (FT Seed)",
+        "ft_total_proj": ft_total, "ft_line": ft_line, "ft_pick": f"DW {dw_side} & Over 2.5 FT",
         "ft_conf": ft_conf, "overall_conf": round(0.4 * h1_conf + 0.6 * ft_conf, 1),
         "home_potential_ft_over": home_pot, "away_potential_ft_over": away_pot,
         "h2h_sample": h2h["n"], "home_last5_sample": min(5, h8["n"]), "away_last5_sample": min(5, a8["n"]),
@@ -377,7 +381,9 @@ def _sync_ledger(conn, rows_to_sync: list):
     now_str = _now_iso()
 
     for r in rows_to_sync:
-        if is_women_fixture(r.get("league_name"), r.get("home_team"), r.get("away_team"), r.get("league_id")):
+        if is_restricted_fixture(
+            r.get("country"), r.get("league_name"), r.get("home_team"), r.get("away_team"), r.get("league_id")
+        ):
             continue
 
         home_pot = r.get("home_potential_ft_over") or compute_side_potential_ft_over(
@@ -484,7 +490,9 @@ def compute_predictions() -> list:
 
         history_backed, seeded_rows, ledger_candidates = [], [], []
         for f in fixtures:
-            if is_women_fixture(f["league_name"], f["home_team_name"], f["away_team_name"], f["league_id"]):
+            if is_restricted_fixture(
+                f["country"], f["league_name"], f["home_team_name"], f["away_team_name"], f["league_id"]
+            ):
                 continue
 
             hid, aid = f["home_team_id"], f["away_team_id"]
@@ -517,13 +525,14 @@ def compute_predictions() -> list:
                 continue
 
             ft_total = round(ft_h_proj + ft_a_proj, 2)
-            ft_line = _over_line(ft_total, cushion=0.50, min_line=1.5)
+            ft_line = FIXED_FT_LINE
             ft_conf = _over_confidence(ft_total, ft_line, (_std(h8["ft_for"][:5]) + _std(a8["ft_ag"][:5])) / 2.0, min(h8["n"], a8["n"]), 14.0)
             h1_available = int(len(h8["h1_for"][:5]) >= 3 and len(a8["h1_for"][:5]) >= 3)
             h1_total = round(ft_total * 0.45, 2)
-            h1_line = _over_line(h1_total, cushion=0.30 if h1_available else 0.40, min_line=0.5)
+            h1_line = FIXED_H1_LINE
             h1_conf = round(max(45.0, ft_conf - 6.0), 1)
             matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
+            dw_side = "1" if matrix_metrics["prob_1"] >= matrix_metrics["prob_2"] else "2"
             home_pot = compute_side_potential_ft_over(ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_1"], matrix_metrics["prob_2"], True)
             away_pot = compute_side_potential_ft_over(ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_2"], matrix_metrics["prob_1"], False)
 
@@ -534,11 +543,11 @@ def compute_predictions() -> list:
                 "home_team": f["home_team_name"], "away_team": f["away_team_name"],
                 "game_date": f["game_date"], "status_short": f["status_short"],
                 "h1_home_proj": round(ft_h_proj * 0.45, 2), "h1_away_proj": round(ft_a_proj * 0.45, 2),
-                "h1_total_proj": h1_total, "h1_line": h1_line, "h1_pick": f"Over {h1_line:.1f} (1H)",
+                "h1_total_proj": h1_total, "h1_line": h1_line, "h1_pick": "Over 0.5 HT",
                 "h1_conf": h1_conf, "h1_available": h1_available,
                 "ft_home_proj": round(ft_h_proj, 2), "ft_away_proj": round(ft_a_proj, 2),
                 "ft_total_proj": ft_total, "ft_line": ft_line,
-                "ft_pick": f"Over {ft_line:.1f} (90m)", "ft_conf": ft_conf,
+                "ft_pick": f"DW {dw_side} & Over 2.5 FT", "ft_conf": ft_conf,
                 "overall_conf": round(0.45 * h1_conf + 0.55 * ft_conf, 1),
                 "home_potential_ft_over": home_pot, "away_potential_ft_over": away_pot,
                 "h2h_sample": h2h["n"], "home_last5_sample": min(5, h8["n"]), "away_last5_sample": min(5, a8["n"]),
@@ -620,7 +629,7 @@ def get_match_detail(game_id: int) -> dict | None:
         tot_std = math.sqrt(h_std ** 2 + a_std ** 2)
         under_over = {
             "total": {
-                "line": pred["total_line_default"] if pred and pred["total_line_default"] is not None else fallback_metrics["total_line_default"],
+                "line": FIXED_FT_LINE,
                 "mean": round(ft_h_proj + ft_a_proj, 2),
                 "std": round(tot_std, 2),
             },
@@ -645,9 +654,9 @@ def get_match_detail(game_id: int) -> dict | None:
         out_fa = pred["calc_form_away"] if pred and pred["calc_form_away"] is not None else fallback_metrics["calc_form_away"]
         out_ph = pred["team_power_home"] if pred and pred["team_power_home"] is not None else fallback_metrics["team_power_home"]
         out_pa = pred["team_power_away"] if pred and pred["team_power_away"] is not None else fallback_metrics["team_power_away"]
-        out_h1_pick = pred["h1_pick"] if pred else None
+        out_h1_pick = pred["h1_pick"] if pred else "Over 0.5 HT"
         out_h1_conf = pred["h1_conf"] if pred else None
-        out_ft_line = pred["ft_line"] if pred else fallback_metrics["total_line_default"]
+        out_ft_line = FIXED_FT_LINE
         out_ft_pick = pred["ft_pick"] if pred else None
         out_ft_conf = pred["ft_conf"] if pred else None
         out_ov_conf = pred["overall_conf"] if pred else None
@@ -664,13 +673,13 @@ def get_match_detail(game_id: int) -> dict | None:
         out_pa = seeded["team_power_away"]
         out_h1_pick = seeded["h1_pick"]
         out_h1_conf = seeded["h1_conf"]
-        out_ft_line = seeded["ft_line"]
+        out_ft_line = FIXED_FT_LINE
         out_ft_pick = seeded["ft_pick"]
         out_ft_conf = seeded["ft_conf"]
         out_ov_conf = seeded["overall_conf"]
         league_n = seeded["league_history_sample"]
         under_over = {
-            "total": {"line": seeded["total_line_default"], "mean": seeded["ft_total_proj"], "std": PREMATCH_BASE_STD},
+            "total": {"line": FIXED_FT_LINE, "mean": seeded["ft_total_proj"], "std": PREMATCH_BASE_STD},
             "home": {"label": game["home_team_name"], "line": seeded["home_line_default"], "mean": seeded["ft_home_proj"], "std": PREMATCH_BASE_STD},
             "away": {"label": game["away_team_name"], "line": seeded["away_line_default"], "mean": seeded["ft_away_proj"], "std": PREMATCH_BASE_STD},
         }
@@ -722,4 +731,4 @@ def get_match_detail(game_id: int) -> dict | None:
 
 if __name__ == "__main__":
     preds = compute_predictions()
-    print(f"Computed {len(preds)} Halftime & Full-Time Goal Over predictions.")
+    print(f"Computed {len(preds)} qualifying Over 0.5 HT / Direct Win / Over 2.5 FT predictions.")
