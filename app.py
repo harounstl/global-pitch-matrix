@@ -1,14 +1,18 @@
 import csv
 import io
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from db import get_conn, init_db
 from engine import compute_predictions, compute_side_potential_ft_over, get_match_detail
-from fetcher import sync_all
+from fetcher import QuotaGuardError, get_quota_status, sync_all
 from filters import is_restricted_fixture
 
 app = FastAPI(title="Global Pitch Matrix")
@@ -19,9 +23,68 @@ STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+AUTO_SYNC_ENABLED = os.getenv("AUTO_SYNC_ENABLED", "true").lower() in ("1", "true", "yes")
+AUTO_SYNC_ON_STARTUP = os.getenv("AUTO_SYNC_ON_STARTUP", "false").lower() in ("1", "true", "yes")
+SYNC_HOURS_UTC = [
+    int(h.strip())
+    for h in os.getenv("SYNC_HOURS_UTC", "6,13,20").split(",")
+    if h.strip().isdigit()
+]
+SYNC_TOKEN = os.getenv("SYNC_TOKEN", "").strip()
+
+_scheduler_started = False
+_scheduler_lock = threading.Lock()
+_last_scheduled_slot: str | None = None
+
 
 def _is_blocked_remark(remark: str | None) -> bool:
     return (remark or "").strip().upper().startswith("BLOCKED[")
+
+
+def _next_sync_utc(now_utc: datetime) -> datetime | None:
+    hours = sorted({h for h in SYNC_HOURS_UTC if 0 <= h <= 23})
+    if not hours:
+        return None
+    for day_offset in (0, 1):
+        base_day = (now_utc + timedelta(days=day_offset)).replace(minute=0, second=0, microsecond=0)
+        for h in hours:
+            candidate = base_day.replace(hour=h)
+            if candidate > now_utc:
+                return candidate
+    return None
+
+
+def _scheduler_loop() -> None:
+    global _last_scheduled_slot
+    while True:
+        try:
+            now_utc = datetime.now(timezone.utc)
+            slot_key = now_utc.strftime("%Y-%m-%d-%H")
+            if now_utc.hour in SYNC_HOURS_UTC and _last_scheduled_slot != slot_key:
+                _last_scheduled_slot = slot_key
+                quota = get_quota_status()
+                if quota["blocked"]:
+                    print(f"[AUTO-SYNC] Skipped slot {slot_key}: quota at {quota['pct_used']}%")
+                else:
+                    summary = sync_all()
+                    print(f"[AUTO-SYNC] Completed slot {slot_key}: {summary}")
+        except QuotaGuardError as exc:
+            print(f"[AUTO-SYNC] Quota guard blocked sync: {exc}")
+        except Exception as exc:
+            print(f"[AUTO-SYNC] Error: {exc}")
+        time.sleep(60)
+
+
+def _ensure_scheduler_started() -> None:
+    global _scheduler_started
+    if not AUTO_SYNC_ENABLED:
+        return
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        t = threading.Thread(target=_scheduler_loop, name="pitch-3x-sync-scheduler", daemon=True)
+        t.start()
+        _scheduler_started = True
 
 
 @app.on_event("startup")
@@ -33,10 +96,21 @@ def on_startup():
     if count == 0:
         try:
             sync_all()
+        except QuotaGuardError as exc:
+            print(f"Initial sync blocked by quota guard: {exc}")
         except Exception as exc:
             print(f"Initial sync skipped/failed on startup: {exc}")
     else:
-        compute_predictions()
+        if AUTO_SYNC_ON_STARTUP:
+            try:
+                sync_all()
+            except QuotaGuardError as exc:
+                print(f"Startup sync blocked by quota guard: {exc}")
+            except Exception as exc:
+                print(f"Startup sync skipped/failed: {exc}")
+        else:
+            compute_predictions()
+    _ensure_scheduler_started()
 
 
 @app.get("/")
@@ -49,6 +123,19 @@ def serve_index():
         if candidate.exists():
             return FileResponse(str(candidate))
     raise HTTPException(status_code=404, detail="index.html not found")
+
+
+@app.get("/api/quota")
+def api_quota():
+    now_utc = datetime.now(timezone.utc)
+    next_run = _next_sync_utc(now_utc)
+    status = get_quota_status()
+    status.update({
+        "auto_sync_enabled": AUTO_SYNC_ENABLED,
+        "sync_hours_utc": SYNC_HOURS_UTC,
+        "next_sync_utc": next_run.isoformat() if next_run else None,
+    })
+    return status
 
 
 @app.get("/api/live")
@@ -136,14 +223,26 @@ def api_match_detail(game_id: int):
 
 
 @app.post("/api/sync")
-def api_sync():
+def api_sync(x_sync_token: str | None = Header(default=None)):
+    if SYNC_TOKEN and x_sync_token != SYNC_TOKEN:
+        raise HTTPException(status_code=401, detail="Invalid sync token")
     try:
         summary = sync_all()
+        status_code = 429 if summary.get("blocked_by_quota") else 200
+        if status_code == 429:
+            raise HTTPException(status_code=429, detail=summary)
         return {
             "status": "ok",
             "sync": summary,
             "predictions_count": summary.get("matrix_captured", 0),
         }
+    except QuotaGuardError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={"blocked_by_quota": True, "message": str(exc), "quota": get_quota_status()},
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
