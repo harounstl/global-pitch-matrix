@@ -4,6 +4,7 @@ Filters out youth, reserve, club friendly, women's, and restricted country (Japa
 Normalizes stored game_date timestamps to UTC ISO-8601 (+00:00) for consistent
 chronological ordering across SQLite and Supabase Postgres.
 Triggers immediate matrix evaluation and ledger capture right after sync.
+Enforces a daily 80% quota guard persisted in the database (SQLite or Postgres).
 """
 import os
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,7 @@ from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
-from db import init_db, upsert_game
+from db import get_conn, init_db, upsert_game
 from filters import is_blocked_country, is_restricted_fixture
 from mock_data import generate_mock_games
 
@@ -25,6 +26,10 @@ API_BASE = (
 )
 API_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
+
+SYNC_DAILY_QUOTA_LIMIT = int(os.getenv("SYNC_DAILY_QUOTA_LIMIT", "100"))
+SYNC_QUOTA_STOP_PCT = float(os.getenv("SYNC_QUOTA_STOP_PCT", "80"))
+QUOTA_STOP_RATIO = max(0.0, min(1.0, SYNC_QUOTA_STOP_PCT / 100.0))
 
 EXCLUDED_COUNTRIES = {"japan", "australia"}
 EXCLUDED_LEAGUE_IDS = set()
@@ -45,6 +50,108 @@ EXCLUDED_LEAGUE_KEYWORDS = (
     "femenina",
     "frauen",
 )
+
+
+class QuotaGuardError(RuntimeError):
+    """Raised when daily API quota reaches the configured stop threshold (default 80%)."""
+
+
+def _ensure_quota_table(conn) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS api_quota_daily (
+            day_utc TEXT PRIMARY KEY,
+            calls_used INTEGER NOT NULL DEFAULT 0,
+            daily_limit INTEGER NOT NULL DEFAULT 100,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def get_quota_status() -> dict:
+    init_db()
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    conn = get_conn()
+    try:
+        _ensure_quota_table(conn)
+        row = conn.execute(
+            "SELECT calls_used, daily_limit, updated_at FROM api_quota_daily WHERE day_utc = ?",
+            (day,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    used = int(row["calls_used"] if row else 0)
+    limit = int(row["daily_limit"] if row else SYNC_DAILY_QUOTA_LIMIT)
+    updated_at = row["updated_at"] if row else None
+    ratio = (used / limit) if limit > 0 else 1.0
+    pct_used = round(ratio * 100.0, 1)
+    blocked = ratio >= QUOTA_STOP_RATIO
+    remaining_before_guard = max(0, int(limit * QUOTA_STOP_RATIO) - used)
+
+    return {
+        "day_utc": day,
+        "calls_used": used,
+        "daily_limit": limit,
+        "pct_used": pct_used,
+        "stop_pct": SYNC_QUOTA_STOP_PCT,
+        "remaining_before_guard": remaining_before_guard,
+        "blocked": blocked,
+        "updated_at": updated_at,
+    }
+
+
+def _assert_quota_available() -> dict:
+    status = get_quota_status()
+    if status["blocked"]:
+        raise QuotaGuardError(
+            f"Daily API quota guard triggered ({status['calls_used']}/{status['daily_limit']} = "
+            f"{status['pct_used']}% >= {status['stop_pct']}%). Sync blocked until UTC reset."
+        )
+    return status
+
+
+def _record_api_call(headers=None) -> dict:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = datetime.now(timezone.utc).isoformat()
+    remaining = None
+    if headers:
+        raw_rem = (
+            headers.get("x-ratelimit-requests-remaining")
+            or headers.get("X-RateLimit-Remaining")
+            or headers.get("x-ratelimit-remaining")
+        )
+        if raw_rem is not None and str(raw_rem).strip().isdigit():
+            remaining = int(str(raw_rem).strip())
+
+    conn = get_conn()
+    try:
+        _ensure_quota_table(conn)
+        row = conn.execute(
+            "SELECT calls_used, daily_limit FROM api_quota_daily WHERE day_utc = ?",
+            (day,),
+        ).fetchone()
+        used = int(row["calls_used"] if row else 0) + 1
+        limit = int(row["daily_limit"] if row else SYNC_DAILY_QUOTA_LIMIT)
+        if remaining is not None:
+            limit = max(limit, used + remaining)
+        conn.execute(
+            """
+            INSERT INTO api_quota_daily (day_utc, calls_used, daily_limit, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(day_utc) DO UPDATE SET
+                calls_used = excluded.calls_used,
+                daily_limit = excluded.daily_limit,
+                updated_at = excluded.updated_at
+            """,
+            (day, used, limit, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return get_quota_status()
 
 
 def is_excluded_league(league_id: int, league_name: str, country: str = "") -> bool:
@@ -140,6 +247,7 @@ def _raise_for_api_errors(data: dict) -> None:
 def fetch_api_games_by_date(date_str: str) -> list:
     if not API_KEY:
         raise RuntimeError("API_SPORTS_KEY is not set")
+    _assert_quota_available()
     headers = {"x-apisports-key": API_KEY}
     resp = requests.get(
         f"{API_BASE}/fixtures",
@@ -148,6 +256,7 @@ def fetch_api_games_by_date(date_str: str) -> list:
         timeout=15,
     )
     resp.raise_for_status()
+    _record_api_call(resp.headers)
     data = resp.json()
     _raise_for_api_errors(data)
     raw = data.get("response", [])
@@ -173,6 +282,7 @@ def fetch_api_games_by_date(date_str: str) -> list:
 def fetch_api_h2h(home_id: int, away_id: int) -> list:
     if not API_KEY:
         raise RuntimeError("API_SPORTS_KEY is not set")
+    _assert_quota_available()
     headers = {"x-apisports-key": API_KEY}
     resp = requests.get(
         f"{API_BASE}/fixtures/headtohead",
@@ -181,6 +291,7 @@ def fetch_api_h2h(home_id: int, away_id: int) -> list:
         timeout=15,
     )
     resp.raise_for_status()
+    _record_api_call(resp.headers)
     data = resp.json()
     _raise_for_api_errors(data)
     parsed = []
@@ -212,7 +323,7 @@ def _capture_matrix_immediately() -> int:
     return len(preds)
 
 
-def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: int = 5) -> dict:
+def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: int = 0) -> dict:
     init_db()
     target_dates = _target_dates(date_str, days_span=days_span)
 
@@ -235,38 +346,61 @@ def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: i
             "dates": target_dates,
             "games_upserted": len(games),
             "matrix_captured": matrix_captured,
+            "quota": get_quota_status(),
         }
 
     if not API_KEY:
         raise RuntimeError("USE_MOCK_DATA is false, but API_SPORTS_KEY is missing")
 
+    quota_before = _assert_quota_available()
+
     all_games = []
     seen_ids = set()
+    stopped_by_quota = False
+    quota_reason = ""
+
     for d_str in target_dates:
-        for g in fetch_api_games_by_date(d_str):
-            upsert_game(g)
-            if g["game_id"] not in seen_ids:
-                seen_ids.add(g["game_id"])
-                all_games.append(g)
+        try:
+            for g in fetch_api_games_by_date(d_str):
+                upsert_game(g)
+                if g["game_id"] not in seen_ids:
+                    seen_ids.add(g["game_id"])
+                    all_games.append(g)
+        except QuotaGuardError as exc:
+            stopped_by_quota = True
+            quota_reason = str(exc)
+            break
 
     h2h_count = 0
-    for g in all_games[:fetch_h2h_limit]:
-        try:
-            h2h_games = fetch_api_h2h(g["home_team_id"], g["away_team_id"])
-            for hg in h2h_games:
-                upsert_game(hg)
-                h2h_count += 1
-        except Exception:
-            continue
+    if not stopped_by_quota and fetch_h2h_limit > 0:
+        for g in all_games[:fetch_h2h_limit]:
+            try:
+                h2h_games = fetch_api_h2h(g["home_team_id"], g["away_team_id"])
+                for hg in h2h_games:
+                    upsert_game(hg)
+                    h2h_count += 1
+            except QuotaGuardError as exc:
+                stopped_by_quota = True
+                quota_reason = str(exc)
+                break
+            except Exception:
+                continue
 
     matrix_captured = _capture_matrix_immediately()
-    return {
+    quota_after = get_quota_status()
+    result = {
         "mode": "live_api",
         "dates": target_dates,
         "games_upserted": len(all_games),
         "h2h_upserted": h2h_count,
         "matrix_captured": matrix_captured,
+        "quota_before": quota_before,
+        "quota": quota_after,
+        "blocked_by_quota": stopped_by_quota,
     }
+    if quota_reason:
+        result["quota_reason"] = quota_reason
+    return result
 
 
 if __name__ == "__main__":
