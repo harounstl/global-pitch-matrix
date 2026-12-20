@@ -3,6 +3,8 @@ Safe-side Halftime (1H Over 0.5), Direct Win (1 / 2), and Full-Time (Over 2.5 FT
 prediction engine for global football (men's only; Japan & Australia blocked).
 Skips fixtures that fail the matrix requirements and captures passing records
 immediately on sync.
+Maintains a rolling 24h ACTIVE_24H slate and persistent ARCHIVE snapshots
+(weekly, monthly, yearly) for football investigation.
 Never treats missing/None half values as 0 goals.
 """
 from datetime import datetime, timezone
@@ -30,6 +32,18 @@ FIXED_FT_LINE = 2.5
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_utc_dt(raw_date: str | None):
+    if not raw_date:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def _mean(vals):
@@ -376,6 +390,73 @@ def _ensure_ledger_columns(conn):
             conn.execute(f"ALTER TABLE prediction_ledger ADD COLUMN {col_name} TEXT")
 
 
+def _ensure_snapshot_table(conn):
+    if getattr(conn, "is_postgres", False):
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS investigation_snapshots (
+                snapshot_id BIGSERIAL PRIMARY KEY,
+                game_id BIGINT NOT NULL,
+                captured_window_utc TEXT NOT NULL,
+                period_week TEXT NOT NULL,
+                period_month TEXT NOT NULL,
+                period_year INTEGER NOT NULL,
+                bucket TEXT NOT NULL DEFAULT 'ACTIVE_24H',
+                game_date TEXT,
+                league_name TEXT,
+                country TEXT,
+                home_team TEXT,
+                away_team TEXT,
+                h1_pick TEXT,
+                ft_pick TEXT,
+                matrix_index REAL,
+                overall_conf REAL,
+                remarks TEXT,
+                status_short TEXT,
+                actual_h1_total INTEGER,
+                actual_ft_total INTEGER,
+                h1_result TEXT DEFAULT 'PENDING',
+                ft_result TEXT DEFAULT 'PENDING',
+                settled_at TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE (game_id, captured_window_utc)
+            )
+            """
+        )
+    else:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS investigation_snapshots (
+                snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                game_id INTEGER NOT NULL,
+                captured_window_utc TEXT NOT NULL,
+                period_week TEXT NOT NULL,
+                period_month TEXT NOT NULL,
+                period_year INTEGER NOT NULL,
+                bucket TEXT NOT NULL DEFAULT 'ACTIVE_24H',
+                game_date TEXT,
+                league_name TEXT,
+                country TEXT,
+                home_team TEXT,
+                away_team TEXT,
+                h1_pick TEXT,
+                ft_pick TEXT,
+                matrix_index REAL,
+                overall_conf REAL,
+                remarks TEXT,
+                status_short TEXT,
+                actual_h1_total INTEGER,
+                actual_ft_total INTEGER,
+                h1_result TEXT DEFAULT 'PENDING',
+                ft_result TEXT DEFAULT 'PENDING',
+                settled_at TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE (game_id, captured_window_utc)
+            )
+            """
+        )
+
+
 def _sync_ledger(conn, rows_to_sync: list):
     _ensure_ledger_columns(conn)
     now_str = _now_iso()
@@ -478,6 +559,108 @@ def _sync_ledger(conn, rows_to_sync: list):
             WHERE game_id = ?
             """,
             (h1_tot, ft_tot, p["home_total"], p["away_total"], h1_res, ft_res, now_str, p["game_id"]),
+        )
+
+
+def _sync_snapshots(conn, rows_to_sync: list):
+    _ensure_snapshot_table(conn)
+    now_dt = datetime.now(timezone.utc)
+    now_str = _now_iso()
+    window_day = now_dt.strftime("%Y-%m-%d")
+
+    for r in rows_to_sync:
+        if is_restricted_fixture(
+            r.get("country"), r.get("league_name"), r.get("home_team"), r.get("away_team"), r.get("league_id")
+        ):
+            continue
+
+        game_dt = _parse_utc_dt(r.get("game_date")) or now_dt
+        iso_year, iso_week, _ = game_dt.isocalendar()
+        period_week = f"{iso_year}-W{iso_week:02d}"
+        period_month = game_dt.strftime("%Y-%m")
+        period_year = int(iso_year)
+
+        age_hours = abs((now_dt - game_dt).total_seconds()) / 3600.0
+        status_short = r.get("status_short") or "NS"
+        bucket = "ARCHIVE" if (age_hours > 24.0 or status_short == "FT") else "ACTIVE_24H"
+
+        params = (
+            r["game_id"], window_day, period_week, period_month, period_year, bucket,
+            r.get("game_date"), r.get("league_name"), r.get("country"),
+            r.get("home_team"), r.get("away_team"), r.get("h1_pick"), r.get("ft_pick"),
+            r.get("matrix_index"), r.get("overall_conf"), r.get("remarks") or "",
+            status_short, now_str,
+        )
+
+        if getattr(conn, "is_postgres", False):
+            conn.execute(
+                """
+                INSERT INTO investigation_snapshots (
+                    game_id, captured_window_utc, period_week, period_month, period_year, bucket,
+                    game_date, league_name, country, home_team, away_team, h1_pick, ft_pick,
+                    matrix_index, overall_conf, remarks, status_short, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (game_id, captured_window_utc) DO UPDATE SET
+                    bucket = EXCLUDED.bucket,
+                    status_short = EXCLUDED.status_short,
+                    remarks = EXCLUDED.remarks
+                """,
+                params,
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO investigation_snapshots (
+                    game_id, captured_window_utc, period_week, period_month, period_year, bucket,
+                    game_date, league_name, country, home_team, away_team, h1_pick, ft_pick,
+                    matrix_index, overall_conf, remarks, status_short, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(game_id, captured_window_utc) DO UPDATE SET
+                    bucket = excluded.bucket,
+                    status_short = excluded.status_short,
+                    remarks = excluded.remarks
+                """,
+                params,
+            )
+
+    # Roll older ACTIVE_24H snapshots into ARCHIVE on every run
+    cutoff_ts = now_dt.timestamp() - 86400
+    stale_rows = conn.execute(
+        "SELECT snapshot_id, game_date, status_short FROM investigation_snapshots WHERE bucket = 'ACTIVE_24H'"
+    ).fetchall()
+    for s in stale_rows:
+        s_dt = _parse_utc_dt(s["game_date"])
+        if s["status_short"] == "FT" or (s_dt and s_dt.timestamp() < cutoff_ts):
+            conn.execute(
+                "UPDATE investigation_snapshots SET bucket = 'ARCHIVE' WHERE snapshot_id = ?",
+                (s["snapshot_id"],),
+            )
+
+    # Backfill settled FT scores from prediction_ledger without mutating finalized rows
+    settled = conn.execute(
+        """
+        SELECT game_id, actual_h1_total, actual_ft_total, h1_result, ft_result, settled_at
+        FROM prediction_ledger
+        WHERE ft_result != 'PENDING'
+        """
+    ).fetchall()
+    for row in settled:
+        conn.execute(
+            """
+            UPDATE investigation_snapshots
+            SET status_short = 'FT',
+                actual_h1_total = COALESCE(actual_h1_total, ?),
+                actual_ft_total = COALESCE(actual_ft_total, ?),
+                h1_result = CASE WHEN h1_result = 'PENDING' THEN ? ELSE h1_result END,
+                ft_result = CASE WHEN ft_result = 'PENDING' THEN ? ELSE ft_result END,
+                settled_at = COALESCE(settled_at, ?)
+            WHERE game_id = ?
+            """,
+            (
+                row["actual_h1_total"], row["actual_ft_total"],
+                row["h1_result"], row["ft_result"], row["settled_at"] or now_str,
+                row["game_id"],
+            ),
         )
 
 
@@ -590,6 +773,7 @@ def compute_predictions() -> list:
                 results,
             )
         _sync_ledger(conn, ledger_candidates)
+        _sync_snapshots(conn, ledger_candidates)
         conn.commit()
         return results
     except Exception:
