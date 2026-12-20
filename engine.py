@@ -19,9 +19,9 @@ HOME_ADV_H1 = 0.14
 PREMATCH_BASE_GOALS = 1.35
 PREMATCH_BASE_STD = 1.15
 MIN_HISTORY_MATCHES = 4
-SEED_INDEX_CAP = 12.0
-SEED_PROB_MIN = 12
-SEED_PROB_MAX = 78
+BASELINE_INDEX_CAP = 12.0
+BASELINE_PROB_MIN = 12
+BASELINE_PROB_MAX = 78
 
 # Fixed matrix lines
 FIXED_H1_LINE = 0.5
@@ -223,10 +223,10 @@ def _team_prior_offset(team_name: str, scale: float = 0.25) -> float:
     return round(norm * scale, 2)
 
 
-def _clamp_seeded_probs(p_1: int, p_x: int, p_2: int):
+def _clamp_baseline_probs(p_1: int, p_x: int, p_2: int):
     rem = max(0, 100 - p_x)
-    c_1 = max(SEED_PROB_MIN, min(SEED_PROB_MAX, int(p_1)))
-    c_2 = max(SEED_PROB_MIN, min(SEED_PROB_MAX, int(p_2)))
+    c_1 = max(BASELINE_PROB_MIN, min(BASELINE_PROB_MAX, int(p_1)))
+    c_2 = max(BASELINE_PROB_MIN, min(BASELINE_PROB_MAX, int(p_2)))
     total = c_1 + c_2
     if total != rem and total > 0:
         c_1 = int(round((c_1 / total) * rem))
@@ -309,22 +309,22 @@ def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_p
     }
 
 
-def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
+def _baseline_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
     league_h, league_a, league_n = _league_avg_totals(conn, game_row["league_id"], game_row["league_name"], game_row["game_date"])
     h_off = _team_prior_offset(game_row["home_team_name"], scale=0.25)
     a_off = _team_prior_offset(game_row["away_team_name"], scale=0.25)
     h_blend = min(1.0, h8["n"] / float(MIN_HISTORY_MATCHES))
     a_blend = min(1.0, a8["n"] / float(MIN_HISTORY_MATCHES))
 
-    h_seed_base = league_h + h_off + HOME_ADV_FT * 0.5
-    a_seed_base = league_a + a_off - HOME_ADV_FT * 0.25
+    h_base = league_h + h_off + HOME_ADV_FT * 0.5
+    a_base = league_a + a_off - HOME_ADV_FT * 0.25
     ft_h_proj = (
-        (1.0 - h_blend) * h_seed_base + h_blend * ((_mean(h8["ft_for"][:5]) + _mean(a8["ft_ag"][:5])) / 2.0 + HOME_ADV_FT * 0.6)
-        if (h8["n"] > 0 and a8["n"] > 0) else h_seed_base
+        (1.0 - h_blend) * h_base + h_blend * ((_mean(h8["ft_for"][:5]) + _mean(a8["ft_ag"][:5])) / 2.0 + HOME_ADV_FT * 0.6)
+        if (h8["n"] > 0 and a8["n"] > 0) else h_base
     )
     ft_a_proj = (
-        (1.0 - a_blend) * a_seed_base + a_blend * ((_mean(a8["ft_for"][:5]) + _mean(h8["ft_ag"][:5])) / 2.0)
-        if (h8["n"] > 0 and a8["n"] > 0) else a_seed_base
+        (1.0 - a_blend) * a_base + a_blend * ((_mean(a8["ft_for"][:5]) + _mean(h8["ft_ag"][:5])) / 2.0)
+        if (h8["n"] > 0 and a8["n"] > 0) else a_base
     )
     ft_h_proj = round(max(0.45, min(3.40, ft_h_proj)), 2)
     ft_a_proj = round(max(0.45, min(3.40, ft_a_proj)), 2)
@@ -334,8 +334,8 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
         {"margins": a8["margins"][:5] or [a_off * 1.4]},
         ft_h_proj, ft_a_proj, h2h,
     )
-    metrics["matrix_index"] = round(max(-SEED_INDEX_CAP, min(SEED_INDEX_CAP, metrics["matrix_index"])), 2)
-    p_1, p_x, p_2 = _clamp_seeded_probs(metrics["prob_1"], metrics["prob_x"], metrics["prob_2"])
+    metrics["matrix_index"] = round(max(-BASELINE_INDEX_CAP, min(BASELINE_INDEX_CAP, metrics["matrix_index"])), 2)
+    p_1, p_x, p_2 = _clamp_baseline_probs(metrics["prob_1"], metrics["prob_x"], metrics["prob_2"])
     metrics.update({"prob_1": p_1, "prob_x": p_x, "prob_2": p_2})
 
     ft_total = round(ft_h_proj + ft_a_proj, 2)
@@ -488,7 +488,7 @@ def compute_predictions() -> list:
         fixtures = conn.execute("SELECT * FROM games WHERE status_short != 'FT' ORDER BY game_date ASC").fetchall()
         allow_api = os.getenv("REMARKS_API_LOOKUP", "0") == "1"
 
-        history_backed, seeded_rows, ledger_candidates = [], [], []
+        history_backed, baseline_rows, ledger_candidates = [], [], []
         for f in fixtures:
             if is_restricted_fixture(
                 f["country"], f["league_name"], f["home_team_name"], f["away_team_name"], f["league_id"]
@@ -505,14 +505,14 @@ def compute_predictions() -> list:
             ft_a_proj = _project_side_ft(a8["ft_for"][:5], h8["ft_ag"][:5], h2h["ft_a"], False, w_h2h)
 
             if not has_full_history or ft_h_proj is None or ft_a_proj is None:
-                seeded_metrics = _seeded_prematch_metrics(conn, f, h8, a8, h2h)
+                baseline_metrics = _baseline_prematch_metrics(conn, f, h8, a8, h2h)
                 row = {
                     "game_id": f["game_id"], "league_id": f["league_id"],
                     "league_name": f["league_name"], "country": f["country"],
                     "home_team_id": hid, "away_team_id": aid,
                     "home_team": f["home_team_name"], "away_team": f["away_team_name"],
                     "game_date": f["game_date"], "status_short": f["status_short"],
-                    "rank_tier": "PREMATCH", **seeded_metrics,
+                    "rank_tier": "PREMATCH", **baseline_metrics,
                 }
                 gate = evaluate_fixture_gate(
                     conn, row, row["home_potential_ft_over"], row["away_potential_ft_over"], allow_api_lookup=allow_api
@@ -521,7 +521,7 @@ def compute_predictions() -> list:
                 row["remarks"] = gate["remarks"]
                 ledger_candidates.append(row)
                 if not gate["blocked"]:
-                    seeded_rows.append(row)
+                    baseline_rows.append(row)
                 continue
 
             ft_total = round(ft_h_proj + ft_a_proj, 2)
@@ -564,7 +564,7 @@ def compute_predictions() -> list:
         for idx, r in enumerate(history_backed):
             r["rank_tier"] = "TOP_5" if idx < 5 else ("TOP_10" if idx < 10 else "OVERALL")
 
-        results = history_backed + seeded_rows
+        results = history_backed + baseline_rows
         conn.execute("DELETE FROM predictions")
         if results:
             conn.executemany(
@@ -662,26 +662,26 @@ def get_match_detail(game_id: int) -> dict | None:
         out_ov_conf = pred["overall_conf"] if pred else None
         league_n = 0
     else:
-        seeded = _seeded_prematch_metrics(conn, game, h8, a8, h2h)
-        out_index = seeded["matrix_index"]
-        out_p1 = seeded["prob_1"]
-        out_px = seeded["prob_x"]
-        out_p2 = seeded["prob_2"]
-        out_fh = seeded["calc_form_home"]
-        out_fa = seeded["calc_form_away"]
-        out_ph = seeded["team_power_home"]
-        out_pa = seeded["team_power_away"]
-        out_h1_pick = seeded["h1_pick"]
-        out_h1_conf = seeded["h1_conf"]
+        baseline = _baseline_prematch_metrics(conn, game, h8, a8, h2h)
+        out_index = baseline["matrix_index"]
+        out_p1 = baseline["prob_1"]
+        out_px = baseline["prob_x"]
+        out_p2 = baseline["prob_2"]
+        out_fh = baseline["calc_form_home"]
+        out_fa = baseline["calc_form_away"]
+        out_ph = baseline["team_power_home"]
+        out_pa = baseline["team_power_away"]
+        out_h1_pick = baseline["h1_pick"]
+        out_h1_conf = baseline["h1_conf"]
         out_ft_line = FIXED_FT_LINE
-        out_ft_pick = seeded["ft_pick"]
-        out_ft_conf = seeded["ft_conf"]
-        out_ov_conf = seeded["overall_conf"]
-        league_n = seeded["league_history_sample"]
+        out_ft_pick = baseline["ft_pick"]
+        out_ft_conf = baseline["ft_conf"]
+        out_ov_conf = baseline["overall_conf"]
+        league_n = baseline["league_history_sample"]
         under_over = {
-            "total": {"line": FIXED_FT_LINE, "mean": seeded["ft_total_proj"], "std": PREMATCH_BASE_STD},
-            "home": {"label": game["home_team_name"], "line": seeded["home_line_default"], "mean": seeded["ft_home_proj"], "std": PREMATCH_BASE_STD},
-            "away": {"label": game["away_team_name"], "line": seeded["away_line_default"], "mean": seeded["ft_away_proj"], "std": PREMATCH_BASE_STD},
+            "total": {"line": FIXED_FT_LINE, "mean": baseline["ft_total_proj"], "std": PREMATCH_BASE_STD},
+            "home": {"label": game["home_team_name"], "line": baseline["home_line_default"], "mean": baseline["ft_home_proj"], "std": PREMATCH_BASE_STD},
+            "away": {"label": game["away_team_name"], "line": baseline["away_line_default"], "mean": baseline["ft_away_proj"], "std": PREMATCH_BASE_STD},
         }
 
     conn.close()
