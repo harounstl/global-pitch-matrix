@@ -4,7 +4,11 @@ import sqlite3
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent / "pitch_matrix.db"
-DATABASE_URL = os.getenv("https://gmrepginoqkynnwpqcnb.supabase.co", "").strip()
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("SUPABASE_DB_URL")
+    or ""
+).strip()
 DB_SCHEMA = re.sub(
     r"[^a-zA-Z0-9_]",
     "",
@@ -215,6 +219,72 @@ def init_db():
         )
     """)
 
+    if conn.is_postgres:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS investigation_snapshots (
+                snapshot_id BIGSERIAL PRIMARY KEY,
+                game_id BIGINT NOT NULL,
+                captured_window_utc TEXT NOT NULL,
+                period_week TEXT NOT NULL,
+                period_month TEXT NOT NULL,
+                period_year INTEGER NOT NULL,
+                bucket TEXT NOT NULL DEFAULT 'ACTIVE_24H',
+                game_date TEXT,
+                league_name TEXT,
+                country TEXT,
+                home_team TEXT,
+                away_team TEXT,
+                h1_pick TEXT,
+                ft_pick TEXT,
+                matrix_index REAL,
+                overall_conf REAL,
+                remarks TEXT,
+                status_short TEXT,
+                actual_h1_total INTEGER,
+                actual_ft_total INTEGER,
+                h1_result TEXT DEFAULT 'PENDING',
+                ft_result TEXT DEFAULT 'PENDING',
+                settled_at TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE (game_id, captured_window_utc)
+            )
+        """)
+    else:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS investigation_snapshots (
+                snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                game_id INTEGER NOT NULL,
+                captured_window_utc TEXT NOT NULL,
+                period_week TEXT NOT NULL,
+                period_month TEXT NOT NULL,
+                period_year INTEGER NOT NULL,
+                bucket TEXT NOT NULL DEFAULT 'ACTIVE_24H',
+                game_date TEXT,
+                league_name TEXT,
+                country TEXT,
+                home_team TEXT,
+                away_team TEXT,
+                h1_pick TEXT,
+                ft_pick TEXT,
+                matrix_index REAL,
+                overall_conf REAL,
+                remarks TEXT,
+                status_short TEXT,
+                actual_h1_total INTEGER,
+                actual_ft_total INTEGER,
+                h1_result TEXT DEFAULT 'PENDING',
+                ft_result TEXT DEFAULT 'PENDING',
+                settled_at TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE (game_id, captured_window_utc)
+            )
+        """)
+
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_inv_snapshots_period_bucket
+        ON investigation_snapshots (period_year, period_month, period_week, bucket)
+    """)
+
     conn.commit()
     conn.close()
 
@@ -235,30 +305,30 @@ def upsert_game(game: dict, conn=None):
             updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(game_id) DO UPDATE SET
-            league_id = excluded.league_id,
-            league_name = excluded.league_name,
-            country = excluded.country,
-            season = excluded.season,
-            game_date = excluded.game_date,
-            status_short = excluded.status_short,
-            status_long = excluded.status_long,
-            home_team_id = excluded.home_team_id,
-            home_team_name = excluded.home_team_name,
-            away_team_id = excluded.away_team_id,
-            away_team_name = excluded.away_team_name,
-            home_q1 = excluded.home_q1,
-            home_q2 = excluded.home_q2,
-            home_q3 = excluded.home_q3,
-            home_q4 = excluded.home_q4,
-            home_ot = excluded.home_ot,
-            home_total = excluded.home_total,
-            away_q1 = excluded.away_q1,
-            away_q2 = excluded.away_q2,
-            away_q3 = excluded.away_q3,
-            away_q4 = excluded.away_q4,
-            away_ot = excluded.away_ot,
-            away_total = excluded.away_total,
-            updated_at = excluded.updated_at
+            league_id = EXCLUDED.league_id,
+            league_name = EXCLUDED.league_name,
+            country = EXCLUDED.country,
+            season = EXCLUDED.season,
+            game_date = EXCLUDED.game_date,
+            status_short = EXCLUDED.status_short,
+            status_long = EXCLUDED.status_long,
+            home_team_id = EXCLUDED.home_team_id,
+            home_team_name = EXCLUDED.home_team_name,
+            away_team_id = EXCLUDED.away_team_id,
+            away_team_name = EXCLUDED.away_team_name,
+            home_q1 = EXCLUDED.home_q1,
+            home_q2 = EXCLUDED.home_q2,
+            home_q3 = EXCLUDED.home_q3,
+            home_q4 = EXCLUDED.home_q4,
+            home_ot = EXCLUDED.home_ot,
+            home_total = EXCLUDED.home_total,
+            away_q1 = EXCLUDED.away_q1,
+            away_q2 = EXCLUDED.away_q2,
+            away_q3 = EXCLUDED.away_q3,
+            away_q4 = EXCLUDED.away_q4,
+            away_ot = EXCLUDED.away_ot,
+            away_total = EXCLUDED.away_total,
+            updated_at = EXCLUDED.updated_at
         """,
         (
             game.get("game_id"),
