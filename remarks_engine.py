@@ -1,16 +1,11 @@
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import urllib.parse
-import urllib.request
 
-API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
-API_SPORTS_BASE = os.getenv("API_SPORTS_BASE", "https://v3.football.api-sports.io").rstrip("/")
 CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "18"))
 
 # Strict football matrix thresholds (env-tunable)
 MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-0.85"))
-MAX_MARKET_DISCOUNT = float(os.getenv("MAX_MARKET_DISCOUNT", "-0.5"))
 MIN_DIRECT_WIN_PROB = float(os.getenv("MIN_DIRECT_WIN_PROB", "48.0"))
 MAX_DRAW_PROB = float(os.getenv("MAX_DRAW_PROB", "27.0"))
 MIN_H1_OVER05_PROJ = float(os.getenv("MIN_H1_OVER05_PROJ", "0.95"))
@@ -66,24 +61,8 @@ def _write_cache(conn, cache_key: str, payload: dict):
     )
 
 
-def _fetch_api_json(path: str, params: dict) -> dict | None:
-    if not API_SPORTS_KEY:
-        return None
-    query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
-    url = f"{API_SPORTS_BASE}/{path.lstrip('/')}?{query}"
-    req = urllib.request.Request(
-        url,
-        headers={"x-apisports-key": API_SPORTS_KEY, "Accept": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
-
-
 def _season_for_date(game_date: str | None) -> str:
-    """API-Football v3 expects the 4-digit start year of the season (e.g., '2026')."""
+    """Expects the 4-digit start year of the season (e.g., '2026')."""
     year = _now_utc().year
     month = _now_utc().month
     if game_date and len(game_date) >= 7:
@@ -120,50 +99,14 @@ def get_team_last3_record(conn, league_id, team_id, game_date: str | None, allow
         (game_date or "9999-12-31", team_id, team_id),
     ).fetchall()
 
-    if rows:
-        goals_for = [r["home_total"] if r["home_team_id"] == team_id else r["away_total"] for r in rows]
-        goals_ag = [r["away_total"] if r["home_team_id"] == team_id else r["home_total"] for r in rows]
-        summary = {
-            "source": "db_ft",
-            "n": len(rows),
-            "avg_for": round(sum(goals_for) / len(goals_for), 2),
-            "avg_ag": round(sum(goals_ag) / len(goals_ag), 2),
-        }
-        _write_cache(conn, cache_key, summary)
-        return summary
-
-    if not allow_api or not API_SPORTS_KEY:
+    if not rows:
         return None
 
-    data = _fetch_api_json("fixtures", {"league": league_id, "season": season, "team": team_id, "last": 3})
-    fixtures = [
-        f for f in ((data or {}).get("response") or [])
-        if ((f.get("fixture") or {}).get("status") or {}).get("short") in ("FT", "AET", "PEN")
-    ][-3:]
-
-    goals_for, goals_ag = [], []
-    for f in fixtures:
-        teams = f.get("teams") or {}
-        ft = (f.get("score") or {}).get("fulltime") or {}
-        goals = f.get("goals") or {}
-        h_id = (teams.get("home") or {}).get("id")
-        h_g = ft.get("home") if ft.get("home") is not None else goals.get("home")
-        a_g = ft.get("away") if ft.get("away") is not None else goals.get("away")
-        if h_g is None or a_g is None:
-            continue
-        if h_id == team_id:
-            goals_for.append(h_g)
-            goals_ag.append(a_g)
-        else:
-            goals_for.append(a_g)
-            goals_ag.append(h_g)
-
-    if not goals_for:
-        return None
-
+    goals_for = [r["home_total"] if r["home_team_id"] == team_id else r["away_total"] for r in rows]
+    goals_ag = [r["away_total"] if r["home_team_id"] == team_id else r["home_total"] for r in rows]
     summary = {
-        "source": "api_ft",
-        "n": len(goals_for),
+        "source": "db_ft",
+        "n": len(rows),
         "avg_for": round(sum(goals_for) / len(goals_for), 2),
         "avg_ag": round(sum(goals_ag) / len(goals_ag), 2),
     }
@@ -191,11 +134,11 @@ def evaluate_fixture_gate(
     allow_api_lookup: bool = False,
 ) -> dict:
     """
-    Strict football matrix gate:
+    Analytical football matrix gate (no bookmaker odds or secondary API lookups):
     1) Over 0.5 HT viability (h1_total_proj >= MIN_H1_OVER05_PROJ)
-    2) 1/2 Direct Win (fav_prob >= MIN_DIRECT_WIN_PROB and prob_x <= MAX_DRAW_PROB)
+    2) Direct lean viability (fav_prob >= MIN_DIRECT_WIN_PROB and prob_x <= MAX_DRAW_PROB)
     3) Over 2.5 FT viability (ft_total_proj >= MIN_FT_OVER25_PROJ)
-    4) Optional Market-line discount & Last-3 FT form guard
+    4) Last-3 FT form guard from stored fixtures
     """
     idx = float(row.get("matrix_index") or 0.0)
     p1 = float(row.get("prob_1") or 40.0)
@@ -204,8 +147,6 @@ def evaluate_fixture_gate(
     h1_total_proj = float(row.get("h1_total_proj") or 0.0)
     ft_total_proj = float(row.get("ft_total_proj") or 0.0)
     ft_line = float(row.get("ft_line") or 2.5)
-    market_line = row.get("market_line")
-    market_line_val = float(market_line) if market_line is not None else None
 
     favor_home = p1 >= p2
     direct_win_side = "1" if favor_home else "2"
@@ -213,8 +154,8 @@ def evaluate_fixture_gate(
     target_pot = home_pot if favor_home else away_pot
     target_line = _parse_line(target_pot) or (ft_line / 2.0)
 
-    h_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), allow_api_lookup)
-    a_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), allow_api_lookup)
+    h_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), False)
+    a_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), False)
     target_l3 = h_l3 if favor_home else a_l3
 
     reasons = []
@@ -225,10 +166,10 @@ def evaluate_fixture_gate(
         blocked = True
         reasons.append(f"h1_low({h1_total_proj:.2f})")
 
-    # 2. Direct Win (1/2) check
+    # 2. Direct lean check
     if fav_prob < MIN_DIRECT_WIN_PROB:
         blocked = True
-        reasons.append(f"weak_direct_win({direct_win_side}:{fav_prob:.0f}%)")
+        reasons.append(f"weak_lean({direct_win_side}:{fav_prob:.0f}%)")
     if px > MAX_DRAW_PROB:
         blocked = True
         reasons.append(f"draw_risk(X:{px:.0f}%)")
@@ -238,21 +179,7 @@ def evaluate_fixture_gate(
         blocked = True
         reasons.append(f"ft_low({ft_total_proj:.2f})")
 
-    # 4. Market discount check (if market_line exists)
-    market_tag = "NO_MKT"
-    if market_line_val is not None:
-        gap = round(market_line_val - target_line, 2)
-        if gap <= MAX_MARKET_DISCOUNT:
-            market_tag = f"MKT_DISCOUNT({gap:+.2f})"
-            if fav_prob < 55:
-                blocked = True
-                reasons.append("market_discount_low_prob")
-        elif gap >= 0.5:
-            market_tag = f"MKT_ABOVE({gap:+.2f})"
-        else:
-            market_tag = f"MKT_ALIGNED({gap:+.2f})"
-
-    # 5. Last-3 FT form check
+    # 4. Last-3 FT form check
     l3_tag = "L3_NONE"
     if target_l3 and target_l3.get("n", 0) > 0:
         l3_avg = float(target_l3["avg_for"])
@@ -264,13 +191,13 @@ def evaluate_fixture_gate(
 
     decision = "BLOCKED" if blocked else "KEEP"
     side_label = "HOME" if favor_home else "AWAY"
-    tier = "MATRIX_12_O25" if not blocked else "SKIP_MATRIX"
-    reason_str = ",".join(reasons) if reasons else "passed_05HT_12_25FT"
+    tier = "MATRIX_MODEL" if not blocked else "SKIP_MATRIX"
+    reason_str = ",".join(reasons) if reasons else "passed_model_gate"
     remark = (
         f"{decision}[{tier}/{side_label}] | IDX {idx:+.2f} | "
-        f"DW:{direct_win_side}({fav_prob:.0f}%) X:{px:.0f}% | "
+        f"LEAN:{direct_win_side}({fav_prob:.0f}%) X:{px:.0f}% | "
         f"HT:{h1_total_proj:.2f} FT:{ft_total_proj:.2f} | "
-        f"{market_tag} | {l3_tag} | {reason_str}"
+        f"MODEL_ONLY | {l3_tag} | {reason_str}"
     )
     return {
         "blocked": blocked,
