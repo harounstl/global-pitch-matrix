@@ -29,6 +29,18 @@ BASELINE_PROB_MAX = 78
 FIXED_H1_LINE = 0.5
 FIXED_FT_LINE = 2.5
 
+# Seeded/demo fixture ID range to exclude from live ledger & snapshots
+DEMO_GAME_ID_MIN = 800000
+DEMO_GAME_ID_MAX = 899999
+
+
+def _is_demo_game_id(game_id) -> bool:
+    try:
+        gid = int(game_id)
+    except (TypeError, ValueError):
+        return False
+    return DEMO_GAME_ID_MIN <= gid <= DEMO_GAME_ID_MAX
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -108,7 +120,7 @@ def _team_recent(conn, team_id: int, before_date: str, limit: int = 8):
     recent_list = []
 
     for r in rows:
-        if is_restricted_fixture(
+        if _is_demo_game_id(r["game_id"]) or is_restricted_fixture(
             r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
         ):
             continue
@@ -173,7 +185,7 @@ def _h2h_last5(conn, home_id: int, away_id: int, before_date: str):
     h1_h, h1_a, ft_h, ft_a = [], [], [], []
     n_valid = 0
     for r in rows:
-        if is_restricted_fixture(
+        if _is_demo_game_id(r["game_id"]) or is_restricted_fixture(
             r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
         ):
             continue
@@ -205,7 +217,7 @@ def _h2h_last5(conn, home_id: int, away_id: int, before_date: str):
 def _league_avg_totals(conn, league_id, league_name: str, before_date: str):
     rows = conn.execute(
         """
-        SELECT country, league_id, league_name, home_team_name, away_team_name, home_total, away_total
+        SELECT game_id, country, league_id, league_name, home_team_name, away_team_name, home_total, away_total
         FROM games
         WHERE status_short = 'FT'
           AND game_date < ?
@@ -218,7 +230,7 @@ def _league_avg_totals(conn, league_id, league_name: str, before_date: str):
     ).fetchall()
     valid = [
         r for r in rows
-        if not is_restricted_fixture(
+        if not _is_demo_game_id(r["game_id"]) and not is_restricted_fixture(
             r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
         )
     ]
@@ -456,13 +468,20 @@ def _ensure_snapshot_table(conn):
             """
         )
 
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_inv_snapshots_period_bucket
+        ON investigation_snapshots (period_year, period_month, period_week, bucket)
+        """
+    )
+
 
 def _sync_ledger(conn, rows_to_sync: list):
     _ensure_ledger_columns(conn)
     now_str = _now_iso()
 
     for r in rows_to_sync:
-        if is_restricted_fixture(
+        if _is_demo_game_id(r.get("game_id")) or is_restricted_fixture(
             r.get("country"), r.get("league_name"), r.get("home_team"), r.get("away_team"), r.get("league_id")
         ):
             continue
@@ -527,6 +546,8 @@ def _sync_ledger(conn, rows_to_sync: list):
     ).fetchall()
 
     for p in pending:
+        if _is_demo_game_id(p["game_id"]):
+            continue
         ft_tot = (
             p["home_total"] + p["away_total"]
             if None not in (p["home_total"], p["away_total"])
@@ -569,7 +590,7 @@ def _sync_snapshots(conn, rows_to_sync: list):
     window_day = now_dt.strftime("%Y-%m-%d")
 
     for r in rows_to_sync:
-        if is_restricted_fixture(
+        if _is_demo_game_id(r.get("game_id")) or is_restricted_fixture(
             r.get("country"), r.get("league_name"), r.get("home_team"), r.get("away_team"), r.get("league_id")
         ):
             continue
@@ -645,6 +666,8 @@ def _sync_snapshots(conn, rows_to_sync: list):
         """
     ).fetchall()
     for row in settled:
+        if _is_demo_game_id(row["game_id"]):
+            continue
         conn.execute(
             """
             UPDATE investigation_snapshots
@@ -673,7 +696,7 @@ def compute_predictions() -> list:
 
         history_backed, baseline_rows, ledger_candidates = [], [], []
         for f in fixtures:
-            if is_restricted_fixture(
+            if _is_demo_game_id(f["game_id"]) or is_restricted_fixture(
                 f["country"], f["league_name"], f["home_team_name"], f["away_team_name"], f["league_id"]
             ):
                 continue
