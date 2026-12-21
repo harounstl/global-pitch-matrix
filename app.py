@@ -11,7 +11,12 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from db import get_conn, init_db
-from engine import compute_predictions, compute_side_potential_ft_over, get_match_detail
+from engine import (
+    _is_demo_game_id,
+    compute_predictions,
+    compute_side_potential_ft_over,
+    get_match_detail,
+)
 from fetcher import QuotaGuardError, get_quota_status, sync_all
 from filters import is_restricted_fixture
 
@@ -23,8 +28,9 @@ STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-AUTO_SYNC_ENABLED = os.getenv("AUTO_SYNC_ENABLED", "true").lower() in ("1", "true", "yes")
+AUTO_SYNC_ENABLED = os.getenv("AUTO_SYNC_ENABLED", "false").lower() in ("1", "true", "yes")
 AUTO_SYNC_ON_STARTUP = os.getenv("AUTO_SYNC_ON_STARTUP", "false").lower() in ("1", "true", "yes")
+API_SYNC_PAUSED = os.getenv("API_SYNC_PAUSED", "true").lower() in ("1", "true", "yes")
 SYNC_HOURS_UTC = [
     int(h.strip())
     for h in os.getenv("SYNC_HOURS_UTC", "6,13,20").split(",")
@@ -35,6 +41,9 @@ SYNC_TOKEN = os.getenv("SYNC_TOKEN", "").strip()
 _scheduler_started = False
 _scheduler_lock = threading.Lock()
 _last_scheduled_slot: str | None = None
+
+_sync_state_lock = threading.Lock()
+_sync_running = False
 
 
 def _is_blocked_remark(remark: str | None) -> bool:
@@ -54,20 +63,50 @@ def _next_sync_utc(now_utc: datetime) -> datetime | None:
     return None
 
 
+def _run_guarded_sync(source: str) -> dict:
+    global _sync_running
+    if API_SYNC_PAUSED:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "paused": True,
+                "source": source,
+                "message": "API sync is paused (API_SYNC_PAUSED=true). Using MODEL_ONLY / Postgres data.",
+            },
+        )
+    with _sync_state_lock:
+        if _sync_running:
+            raise HTTPException(
+                status_code=409,
+                detail={"sync_in_progress": True, "source": source, "message": "Sync already in progress"},
+            )
+        _sync_running = True
+    try:
+        return sync_all()
+    finally:
+        with _sync_state_lock:
+            _sync_running = False
+
+
 def _scheduler_loop() -> None:
     global _last_scheduled_slot
     while True:
         try:
+            if API_SYNC_PAUSED:
+                time.sleep(60)
+                continue
             now_utc = datetime.now(timezone.utc)
             slot_key = now_utc.strftime("%Y-%m-%d-%H")
             if now_utc.hour in SYNC_HOURS_UTC and _last_scheduled_slot != slot_key:
                 _last_scheduled_slot = slot_key
                 quota = get_quota_status()
-                if quota["blocked"]:
-                    print(f"[AUTO-SYNC] Skipped slot {slot_key}: quota at {quota['pct_used']}%")
+                if quota.get("blocked"):
+                    print(f"[AUTO-SYNC] Skipped slot {slot_key}: quota at {quota.get('pct_used')}%")
                 else:
-                    summary = sync_all()
+                    summary = _run_guarded_sync("scheduler")
                     print(f"[AUTO-SYNC] Completed slot {slot_key}: {summary}")
+        except HTTPException as exc:
+            print(f"[AUTO-SYNC] Guarded skip: {exc.detail}")
         except QuotaGuardError as exc:
             print(f"[AUTO-SYNC] Quota guard blocked sync: {exc}")
         except Exception as exc:
@@ -77,7 +116,7 @@ def _scheduler_loop() -> None:
 
 def _ensure_scheduler_started() -> None:
     global _scheduler_started
-    if not AUTO_SYNC_ENABLED:
+    if not AUTO_SYNC_ENABLED or API_SYNC_PAUSED:
         return
     with _scheduler_lock:
         if _scheduler_started:
@@ -93,23 +132,33 @@ def on_startup():
     conn = get_conn()
     count = conn.execute("SELECT COUNT(*) AS cnt FROM games").fetchone()["cnt"]
     conn.close()
-    if count == 0:
+
+    if API_SYNC_PAUSED:
+        if count > 0:
+            compute_predictions()
+        else:
+            print("Startup sync skipped: API_SYNC_PAUSED=true and games table is empty.")
+    elif count == 0:
         try:
-            sync_all()
+            _run_guarded_sync("startup_empty")
+        except HTTPException as exc:
+            print(f"Initial sync guarded: {exc.detail}")
         except QuotaGuardError as exc:
             print(f"Initial sync blocked by quota guard: {exc}")
         except Exception as exc:
             print(f"Initial sync skipped/failed on startup: {exc}")
+    elif AUTO_SYNC_ON_STARTUP:
+        try:
+            _run_guarded_sync("startup")
+        except HTTPException as exc:
+            print(f"Startup sync guarded: {exc.detail}")
+        except QuotaGuardError as exc:
+            print(f"Startup sync blocked by quota guard: {exc}")
+        except Exception as exc:
+            print(f"Startup sync skipped/failed: {exc}")
     else:
-        if AUTO_SYNC_ON_STARTUP:
-            try:
-                sync_all()
-            except QuotaGuardError as exc:
-                print(f"Startup sync blocked by quota guard: {exc}")
-            except Exception as exc:
-                print(f"Startup sync skipped/failed: {exc}")
-        else:
-            compute_predictions()
+        compute_predictions()
+
     _ensure_scheduler_started()
 
 
@@ -128,10 +177,12 @@ def serve_index():
 @app.get("/api/quota")
 def api_quota():
     now_utc = datetime.now(timezone.utc)
-    next_run = _next_sync_utc(now_utc)
+    next_run = _next_sync_utc(now_utc) if (AUTO_SYNC_ENABLED and not API_SYNC_PAUSED) else None
     status = get_quota_status()
     status.update({
         "auto_sync_enabled": AUTO_SYNC_ENABLED,
+        "api_sync_paused": API_SYNC_PAUSED,
+        "sync_running": _sync_running,
         "sync_hours_utc": SYNC_HOURS_UTC,
         "next_sync_utc": next_run.isoformat() if next_run else None,
     })
@@ -148,7 +199,8 @@ def api_live():
     conn.close()
     return [
         dict(r) for r in rows
-        if not is_restricted_fixture(
+        if not _is_demo_game_id(r["game_id"])
+        and not is_restricted_fixture(
             r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
         )
     ]
@@ -172,6 +224,8 @@ def api_predictions(
     items = []
     for r in rows:
         item = dict(r)
+        if _is_demo_game_id(item.get("game_id")):
+            continue
         if is_restricted_fixture(
             item.get("country"), item.get("league_name"), item.get("home_team"), item.get("away_team")
         ):
@@ -216,6 +270,8 @@ def api_predictions(
 
 @app.get("/api/match/{game_id}")
 def api_match_detail(game_id: int):
+    if _is_demo_game_id(game_id):
+        raise HTTPException(status_code=404, detail="Match not found")
     detail = get_match_detail(game_id)
     if not detail:
         raise HTTPException(status_code=404, detail="Match not found")
@@ -227,9 +283,8 @@ def api_sync(x_sync_token: str | None = Header(default=None)):
     if SYNC_TOKEN and x_sync_token != SYNC_TOKEN:
         raise HTTPException(status_code=401, detail="Invalid sync token")
     try:
-        summary = sync_all()
-        status_code = 429 if summary.get("blocked_by_quota") else 200
-        if status_code == 429:
+        summary = _run_guarded_sync("manual")
+        if summary.get("blocked_by_quota"):
             raise HTTPException(status_code=429, detail=summary)
         return {
             "status": "ok",
@@ -263,6 +318,8 @@ def api_ledger(
     out = []
     for r in rows:
         row = dict(r)
+        if _is_demo_game_id(row.get("game_id")):
+            continue
         if is_restricted_fixture(
             row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
         ):
@@ -293,6 +350,8 @@ def export_ledger(include_blocked: bool = Query(default=False)):
     writer.writeheader()
     for r in rows:
         row = dict(r)
+        if _is_demo_game_id(row.get("game_id")):
+            continue
         if is_restricted_fixture(
             row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
         ):
@@ -320,3 +379,101 @@ def export_ledger(include_blocked: bool = Query(default=False)):
 @app.get("/api/ledger/csv")
 def api_ledger_csv(include_blocked: bool = Query(default=False)):
     return export_ledger(include_blocked=include_blocked)
+
+
+def _query_archive_snapshots(
+    bucket: str | None = None,
+    period_week: str | None = None,
+    period_month: str | None = None,
+    period_year: int | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    init_db()
+    conn = get_conn()
+    clauses = []
+    params: list = []
+
+    if bucket:
+        clauses.append("bucket = ?")
+        params.append(bucket.strip().upper())
+    if period_week:
+        clauses.append("period_week = ?")
+        params.append(period_week.strip())
+    if period_month:
+        clauses.append("period_month = ?")
+        params.append(period_month.strip())
+    if period_year is not None:
+        clauses.append("period_year = ?")
+        params.append(int(period_year))
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"SELECT * FROM investigation_snapshots {where_sql} ORDER BY game_date DESC, snapshot_id DESC LIMIT ?"
+    params.append(limit)
+
+    rows = conn.execute(sql, tuple(params)).fetchall()
+    conn.close()
+
+    out = []
+    for r in rows:
+        row = dict(r)
+        if _is_demo_game_id(row.get("game_id")):
+            continue
+        if is_restricted_fixture(
+            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
+        ):
+            continue
+        out.append(row)
+    return out
+
+
+@app.get("/api/archive")
+def api_archive(
+    bucket: str | None = Query(default=None),
+    period_week: str | None = Query(default=None),
+    period_month: str | None = Query(default=None),
+    period_year: int | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=1000),
+):
+    return _query_archive_snapshots(
+        bucket=bucket,
+        period_week=period_week,
+        period_month=period_month,
+        period_year=period_year,
+        limit=limit,
+    )
+
+
+@app.get("/api/archive/csv")
+def api_archive_csv(
+    bucket: str | None = Query(default=None),
+    period_week: str | None = Query(default=None),
+    period_month: str | None = Query(default=None),
+    period_year: int | None = Query(default=None),
+    limit: int = Query(default=1000, ge=1, le=5000),
+):
+    rows = _query_archive_snapshots(
+        bucket=bucket,
+        period_week=period_week,
+        period_month=period_month,
+        period_year=period_year,
+        limit=limit,
+    )
+    output = io.StringIO()
+    columns = [
+        "snapshot_id", "game_id", "captured_window_utc", "period_week", "period_month", "period_year",
+        "bucket", "game_date", "league_name", "country", "home_team", "away_team",
+        "h1_pick", "ft_pick", "matrix_index", "overall_conf", "status_short",
+        "actual_h1_total", "actual_ft_total", "h1_result", "ft_result", "settled_at", "remarks",
+    ]
+    writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+
+    output.seek(0)
+    filename = f"pitch_matrix_archive_{period_week or period_month or period_year or 'all'}.csv"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
