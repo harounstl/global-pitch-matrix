@@ -1,10 +1,8 @@
 """
-Real-time & scheduled data fetcher for API-SPORTS Football v3.
-Filters out youth, reserve, club friendly, women's, and restricted country (Japan, Australia) clutter.
-Normalizes stored game_date timestamps to UTC ISO-8601 (+00:00) for consistent
-chronological ordering across SQLite and Supabase Postgres.
-Triggers immediate matrix evaluation and ledger capture right after sync.
-Enforces a daily 80% quota guard persisted in the database (SQLite or Postgres).
+Real-time & scheduled data fetcher for football-data.org API v4.
+Fetches both recent finished results (for Over 2.5 FT team history) and upcoming
+fixtures in minimal API calls (10 calls/min, unlimited daily quota on free tier).
+Normalizes stored game_date timestamps to UTC ISO-8601 (+00:00).
 """
 import os
 from datetime import datetime, timedelta, timezone
@@ -20,40 +18,41 @@ load_dotenv()
 
 EAT_TZ = ZoneInfo("Africa/Dar_es_Salaam")
 API_BASE = (
-    os.getenv("API_SPORTS_BASE_URL", "https://v3.football.api-sports.io")
+    os.getenv("FOOTBALL_DATA_BASE_URL", "https://football-data.org")
     .strip()
     .rstrip("/")
 )
-API_KEY = os.getenv("API_SPORTS_KEY", "").strip()
+API_KEY = os.getenv("FOOTBALL_DATA_KEY", "").strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
 
-SYNC_DAILY_QUOTA_LIMIT = int(os.getenv("SYNC_DAILY_QUOTA_LIMIT", "100"))
-SYNC_QUOTA_STOP_PCT = float(os.getenv("SYNC_QUOTA_STOP_PCT", "80"))
+# football-data.org free tier allows 10 requests/minute (unlimited daily).
+# Set a high safety ceiling (e.g., 5000/day) so existing quota guards never block normal syncs.
+SYNC_DAILY_QUOTA_LIMIT = int(os.getenv("SYNC_DAILY_QUOTA_LIMIT", "5000"))
+SYNC_QUOTA_STOP_PCT = float(os.getenv("SYNC_QUOTA_STOP_PCT", "90"))
 QUOTA_STOP_RATIO = max(0.0, min(1.0, SYNC_QUOTA_STOP_PCT / 100.0))
 
 EXCLUDED_COUNTRIES = {"japan", "australia"}
-EXCLUDED_LEAGUE_IDS = set()
 EXCLUDED_LEAGUE_KEYWORDS = (
-    "u17",
-    "u18",
-    "u19",
-    "u20",
-    "u21",
-    "u23",
-    "youth",
-    "reserve",
-    "reserves",
-    "friendly",
-    "friendlies",
-    "women",
-    "feminine",
-    "femenina",
-    "frauen",
+    "u17", "u18", "u19", "u20", "u21", "u23",
+    "youth", "reserve", "reserves", "friendly", "friendlies",
+    "women", "feminine", "femenina", "frauen",
 )
+
+STATUS_MAP = {
+    "FINISHED": ("FT", "Match Finished"),
+    "IN_PLAY": ("LIVE", "In Play"),
+    "PAUSED": ("HT", "Halftime"),
+    "HALFTIME": ("HT", "Halftime"),
+    "TIMED": ("NS", "Not Started"),
+    "SCHEDULED": ("NS", "Not Started"),
+    "POSTPONED": ("PST", "Postponed"),
+    "SUSPENDED": ("SUSP", "Suspended"),
+    "CANCELLED": ("CANC", "Cancelled"),
+}
 
 
 class QuotaGuardError(RuntimeError):
-    """Raised when daily API quota reaches the configured stop threshold (default 80%)."""
+    """Raised if daily request safety threshold is exceeded."""
 
 
 def _ensure_quota_table(conn) -> None:
@@ -62,7 +61,7 @@ def _ensure_quota_table(conn) -> None:
         CREATE TABLE IF NOT EXISTS api_quota_daily (
             day_utc TEXT PRIMARY KEY,
             calls_used INTEGER NOT NULL DEFAULT 0,
-            daily_limit INTEGER NOT NULL DEFAULT 100,
+            daily_limit INTEGER NOT NULL DEFAULT 5000,
             updated_at TEXT NOT NULL
         )
         """
@@ -85,12 +84,13 @@ def get_quota_status() -> dict:
     used = int(row["calls_used"] if row else 0)
     limit = int(row["daily_limit"] if row else SYNC_DAILY_QUOTA_LIMIT)
     updated_at = row["updated_at"] if row else None
-    ratio = (used / limit) if limit > 0 else 1.0
+    ratio = (used / limit) if limit > 0 else 0.0
     pct_used = round(ratio * 100.0, 1)
     blocked = ratio >= QUOTA_STOP_RATIO
     remaining_before_guard = max(0, int(limit * QUOTA_STOP_RATIO) - used)
 
     return {
+        "provider": "football-data.org",
         "day_utc": day,
         "calls_used": used,
         "daily_limit": limit,
@@ -106,25 +106,14 @@ def _assert_quota_available() -> dict:
     status = get_quota_status()
     if status["blocked"]:
         raise QuotaGuardError(
-            f"Daily API quota guard triggered ({status['calls_used']}/{status['daily_limit']} = "
-            f"{status['pct_used']}% >= {status['stop_pct']}%). Sync blocked until UTC reset."
+            f"Daily API safety guard triggered ({status['calls_used']}/{status['daily_limit']})."
         )
     return status
 
 
-def _record_api_call(headers=None) -> dict:
+def _record_api_call() -> dict:
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     now = datetime.now(timezone.utc).isoformat()
-    remaining = None
-    if headers:
-        raw_rem = (
-            headers.get("x-ratelimit-requests-remaining")
-            or headers.get("X-RateLimit-Remaining")
-            or headers.get("x-ratelimit-remaining")
-        )
-        if raw_rem is not None and str(raw_rem).strip().isdigit():
-            remaining = int(str(raw_rem).strip())
-
     conn = get_conn()
     try:
         _ensure_quota_table(conn)
@@ -134,29 +123,24 @@ def _record_api_call(headers=None) -> dict:
         ).fetchone()
         used = int(row["calls_used"] if row else 0) + 1
         limit = int(row["daily_limit"] if row else SYNC_DAILY_QUOTA_LIMIT)
-        if remaining is not None:
-            limit = max(limit, used + remaining)
         conn.execute(
             """
             INSERT INTO api_quota_daily (day_utc, calls_used, daily_limit, updated_at)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(day_utc) DO UPDATE SET
-                calls_used = excluded.calls_used,
-                daily_limit = excluded.daily_limit,
-                updated_at = excluded.updated_at
+                calls_used = EXCLUDED.calls_used,
+                daily_limit = EXCLUDED.daily_limit,
+                updated_at = EXCLUDED.updated_at
             """,
             (day, used, limit, now),
         )
         conn.commit()
     finally:
         conn.close()
-
     return get_quota_status()
 
 
-def is_excluded_league(league_id: int, league_name: str, country: str = "") -> bool:
-    if league_id in EXCLUDED_LEAGUE_IDS:
-        return True
+def is_excluded_league(league_name: str, country: str = "") -> bool:
     c_norm = (country or "").strip().lower()
     if c_norm in EXCLUDED_COUNTRIES or is_blocked_country(c_norm):
         return True
@@ -179,142 +163,102 @@ def _to_utc_iso(raw_date: str) -> str:
         return raw_date
 
 
-def _parse_api_game(item: dict) -> dict:
-    fixture = item.get("fixture", {})
-    league = item.get("league", {})
-    teams = item.get("teams", {})
-    goals = item.get("goals", {})
-    score = item.get("score", {})
-    ht = score.get("halftime", {})
-    ft = score.get("fulltime", {})
-    et = score.get("extratime", {})
-    status = fixture.get("status", {})
+def _parse_football_data_match(item: dict) -> dict | None:
+    home_team = item.get("homeTeam") or {}
+    away_team = item.get("awayTeam") or {}
+    # Skip TBD knockout matches where teams aren't assigned yet
+    if not home_team.get("id") or not away_team.get("id"):
+        return None
 
-    home_ft = ft.get("home") if ft.get("home") is not None else goals.get("home")
-    away_ft = ft.get("away") if ft.get("away") is not None else goals.get("away")
+    comp = item.get("competition") or {}
+    area = item.get("area") or {}
+    season = item.get("season") or {}
+    score = item.get("score") or {}
+    ht = score.get("halfTime") or {}
+    ft = score.get("fullTime") or {}
+    et = score.get("extraTime") or {}
 
+    raw_status = item.get("status", "SCHEDULED")
+    norm_short, norm_long = STATUS_MAP.get(raw_status, (raw_status, raw_status))
+
+    home_ft = ft.get("home")
+    away_ft = ft.get("away")
     home_ht = ht.get("home")
     away_ht = ht.get("away")
+
     home_2h = (home_ft - home_ht) if (home_ft is not None and home_ht is not None) else None
     away_2h = (away_ft - away_ht) if (away_ft is not None and away_ht is not None) else None
 
-    home_et = et.get("home") or 0
-    away_et = et.get("away") or 0
-
-    raw_short = status.get("short", "NS")
-    norm_short = "FT" if raw_short in ("FT", "AET", "PEN") else raw_short
+    season_start = (season.get("startDate") or "")[:4]
 
     return {
-        "game_id": fixture["id"],
-        "league_id": league.get("id"),
-        "league_name": league.get("name", "Unknown"),
-        "country": league.get("country", ""),
-        "season": str(league.get("season", "")),
-        "game_date": _to_utc_iso(fixture.get("date", "")),
+        "game_id": int(item["id"]),
+        "league_id": int(comp.get("id") or 0),
+        "league_name": comp.get("name", "Unknown"),
+        "country": area.get("name", ""),
+        "season": season_start,
+        "game_date": _to_utc_iso(item.get("utcDate", "")),
         "status_short": norm_short,
-        "status_long": status.get("long", "Not Started"),
-        "home_team_id": teams["home"]["id"],
-        "home_team_name": teams["home"]["name"],
-        "away_team_id": teams["away"]["id"],
-        "away_team_name": teams["away"]["name"],
+        "status_long": norm_long,
+        "home_team_id": int(home_team["id"]),
+        "home_team_name": home_team.get("shortName") or home_team.get("name", "Home"),
+        "away_team_id": int(away_team["id"]),
+        "away_team_name": away_team.get("shortName") or away_team.get("name", "Away"),
         "home_q1": home_ht,
         "home_q2": 0 if home_ht is not None else None,
         "home_q3": home_2h,
         "home_q4": 0 if home_2h is not None else None,
-        "home_ot": home_et,
+        "home_ot": et.get("home") or 0,
         "home_total": home_ft,
         "away_q1": away_ht,
         "away_q2": 0 if away_ht is not None else None,
         "away_q3": away_2h,
         "away_q4": 0 if away_2h is not None else None,
-        "away_ot": away_et,
+        "away_ot": et.get("away") or 0,
         "away_total": away_ft,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
-def _raise_for_api_errors(data: dict) -> None:
-    errors = data.get("errors")
-    if not errors:
-        return
-    if isinstance(errors, dict):
-        detail = "; ".join(f"{k}: {v}" for k, v in errors.items())
-    else:
-        detail = str(errors)
-    raise RuntimeError(f"API-Sports error: {detail}")
-
-
-def fetch_api_games_by_date(date_str: str) -> list:
+def fetch_matches_range(date_from: str, date_to: str) -> list[dict]:
+    """
+    Fetches all free-tier competition matches between date_from and date_to (inclusive, max 10 days)
+    in ONE single API request using header X-Auth-Token.
+    """
     if not API_KEY:
-        raise RuntimeError("API_SPORTS_KEY is not set")
+        raise RuntimeError("FOOTBALL_DATA_KEY is not set")
     _assert_quota_available()
-    headers = {"x-apisports-key": API_KEY}
+
+    headers = {"X-Auth-Token": API_KEY}
     resp = requests.get(
-        f"{API_BASE}/fixtures",
+        f"{API_BASE}/matches",
         headers=headers,
-        params={"date": date_str, "timezone": "Africa/Dar_es_Salaam"},
-        timeout=15,
+        params={"dateFrom": date_from, "dateTo": date_to},
+        timeout=20,
     )
+    if resp.status_code == 429:
+        raise RuntimeError("football-data.org rate limit reached (10 calls/min). Wait 60s and retry.")
     resp.raise_for_status()
-    _record_api_call(resp.headers)
+    _record_api_call()
+
     data = resp.json()
-    _raise_for_api_errors(data)
-    raw = data.get("response", [])
     parsed = []
-    for item in raw:
-        lg = item.get("league", {})
-        c_name = lg.get("country", "")
-        if is_excluded_league(lg.get("id"), lg.get("name", ""), c_name):
+    for item in data.get("matches", []):
+        game = _parse_football_data_match(item)
+        if not game:
             continue
-        game = _parse_api_game(item)
+        if is_excluded_league(game["league_name"], game["country"]):
+            continue
         if is_restricted_fixture(
-            game.get("country"),
-            game.get("league_name"),
-            game.get("home_team_name"),
-            game.get("away_team_name"),
-            game.get("league_id"),
+            game["country"],
+            game["league_name"],
+            game["home_team_name"],
+            game["away_team_name"],
+            game["league_id"],
         ):
             continue
         parsed.append(game)
     return parsed
-
-
-def fetch_api_h2h(home_id: int, away_id: int) -> list:
-    if not API_KEY:
-        raise RuntimeError("API_SPORTS_KEY is not set")
-    _assert_quota_available()
-    headers = {"x-apisports-key": API_KEY}
-    resp = requests.get(
-        f"{API_BASE}/fixtures/headtohead",
-        headers=headers,
-        params={"h2h": f"{home_id}-{away_id}", "last": 10},
-        timeout=15,
-    )
-    resp.raise_for_status()
-    _record_api_call(resp.headers)
-    data = resp.json()
-    _raise_for_api_errors(data)
-    parsed = []
-    for item in data.get("response", []):
-        game = _parse_api_game(item)
-        if is_restricted_fixture(
-            game.get("country"),
-            game.get("league_name"),
-            game.get("home_team_name"),
-            game.get("away_team_name"),
-            game.get("league_id"),
-        ):
-            continue
-        parsed.append(game)
-    return parsed
-
-
-def _target_dates(start_date: str | None = None, days_span: int = 2) -> list[str]:
-    if start_date:
-        base_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=EAT_TZ)
-    else:
-        base_dt = datetime.now(EAT_TZ)
-    return [(base_dt + timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(days_span)]
 
 
 def _capture_matrix_immediately() -> int:
@@ -323,9 +267,22 @@ def _capture_matrix_immediately() -> int:
     return len(preds)
 
 
-def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: int = 0) -> dict:
+def sync_all(date_str: str | None = None, days_span: int = 2, history_days: int = 7) -> dict:
+    """
+    Pulls past `history_days` of finished matches + upcoming `days_span` fixtures
+    in 1 single API request (max 10-day window allowed by football-data.org).
+    """
     init_db()
-    target_dates = _target_dates(date_str, days_span=days_span)
+    base_dt = (
+        datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=EAT_TZ)
+        if date_str
+        else datetime.now(EAT_TZ)
+    )
+    # football-data.org allows up to a 10-day window per /matches call
+    safe_history = min(max(1, history_days), 7)
+    safe_future = min(max(1, days_span), 2)
+    date_from = (base_dt - timedelta(days=safe_history)).strftime("%Y-%m-%d")
+    date_to = (base_dt + timedelta(days=safe_future)).strftime("%Y-%m-%d")
 
     if USE_MOCK:
         games = [
@@ -343,66 +300,33 @@ def sync_all(date_str: str | None = None, days_span: int = 2, fetch_h2h_limit: i
         matrix_captured = _capture_matrix_immediately()
         return {
             "mode": "mock",
-            "dates": target_dates,
+            "date_range": f"{date_from}..{date_to}",
             "games_upserted": len(games),
             "matrix_captured": matrix_captured,
             "quota": get_quota_status(),
         }
 
     if not API_KEY:
-        raise RuntimeError("USE_MOCK_DATA is false, but API_SPORTS_KEY is missing")
+        raise RuntimeError("USE_MOCK_DATA is false, but FOOTBALL_DATA_KEY is missing")
 
     quota_before = _assert_quota_available()
-
-    all_games = []
-    seen_ids = set()
-    stopped_by_quota = False
-    quota_reason = ""
-
-    for d_str in target_dates:
-        try:
-            for g in fetch_api_games_by_date(d_str):
-                upsert_game(g)
-                if g["game_id"] not in seen_ids:
-                    seen_ids.add(g["game_id"])
-                    all_games.append(g)
-        except QuotaGuardError as exc:
-            stopped_by_quota = True
-            quota_reason = str(exc)
-            break
-
-    h2h_count = 0
-    if not stopped_by_quota and fetch_h2h_limit > 0:
-        for g in all_games[:fetch_h2h_limit]:
-            try:
-                h2h_games = fetch_api_h2h(g["home_team_id"], g["away_team_id"])
-                for hg in h2h_games:
-                    upsert_game(hg)
-                    h2h_count += 1
-            except QuotaGuardError as exc:
-                stopped_by_quota = True
-                quota_reason = str(exc)
-                break
-            except Exception:
-                continue
+    games = fetch_matches_range(date_from, date_to)
+    for g in games:
+        upsert_game(g)
 
     matrix_captured = _capture_matrix_immediately()
     quota_after = get_quota_status()
-    result = {
-        "mode": "live_api",
-        "dates": target_dates,
-        "games_upserted": len(all_games),
-        "h2h_upserted": h2h_count,
+
+    return {
+        "mode": "football-data.org",
+        "date_range": f"{date_from}..{date_to}",
+        "games_upserted": len(games),
         "matrix_captured": matrix_captured,
         "quota_before": quota_before,
         "quota": quota_after,
-        "blocked_by_quota": stopped_by_quota,
+        "blocked_by_quota": False,
     }
-    if quota_reason:
-        result["quota_reason"] = quota_reason
-    return result
 
 
 if __name__ == "__main__":
-    result = sync_all()
-    print("Sync complete:", result)
+    print("Sync complete:", sync_all())
