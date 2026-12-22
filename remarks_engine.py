@@ -4,12 +4,10 @@ import os
 
 CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "18"))
 
-# Strict football matrix thresholds (env-tunable)
-MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-0.85"))
-MIN_DIRECT_WIN_PROB = float(os.getenv("MIN_DIRECT_WIN_PROB", "48.0"))
-MAX_DRAW_PROB = float(os.getenv("MAX_DRAW_PROB", "27.0"))
-MIN_H1_OVER05_PROJ = float(os.getenv("MIN_H1_OVER05_PROJ", "0.95"))
+# Strict Over 2.5 FT football matrix thresholds
 MIN_FT_OVER25_PROJ = float(os.getenv("MIN_FT_OVER25_PROJ", "2.65"))
+MIN_FT_OVER25_CONF = float(os.getenv("MIN_FT_OVER25_CONF", "55.0"))
+MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-0.85"))
 
 
 def _now_utc() -> datetime:
@@ -54,15 +52,14 @@ def _write_cache(conn, cache_key: str, payload: dict):
         INSERT INTO remarks_cache (cache_key, payload_json, fetched_at)
         VALUES (?, ?, ?)
         ON CONFLICT(cache_key) DO UPDATE SET
-            payload_json = excluded.payload_json,
-            fetched_at = excluded.fetched_at
+            payload_json = EXCLUDED.payload_json,
+            fetched_at = EXCLUDED.fetched_at
         """,
         (cache_key, json.dumps(payload), _now_utc().isoformat()),
     )
 
 
 def _season_for_date(game_date: str | None) -> str:
-    """Expects the 4-digit start year of the season (e.g., '2026')."""
     year = _now_utc().year
     month = _now_utc().month
     if game_date and len(game_date) >= 7:
@@ -109,21 +106,10 @@ def get_team_last3_record(conn, league_id, team_id, game_date: str | None, allow
         "n": len(rows),
         "avg_for": round(sum(goals_for) / len(goals_for), 2),
         "avg_ag": round(sum(goals_ag) / len(goals_ag), 2),
+        "avg_total": round(sum(f + a for f, a in zip(goals_for, goals_ag)) / len(rows), 2),
     }
     _write_cache(conn, cache_key, summary)
     return summary
-
-
-def _parse_line(pot_str: str | None) -> float | None:
-    if not pot_str:
-        return None
-    parts = pot_str.replace("O", "", 1).strip().split()
-    if not parts:
-        return None
-    try:
-        return float(parts[0])
-    except ValueError:
-        return None
 
 
 def evaluate_fixture_gate(
@@ -134,74 +120,60 @@ def evaluate_fixture_gate(
     allow_api_lookup: bool = False,
 ) -> dict:
     """
-    Analytical football matrix gate (no bookmaker odds or secondary API lookups):
-    1) Over 0.5 HT viability (h1_total_proj >= MIN_H1_OVER05_PROJ)
-    2) Direct lean viability (fav_prob >= MIN_DIRECT_WIN_PROB and prob_x <= MAX_DRAW_PROB)
-    3) Over 2.5 FT viability (ft_total_proj >= MIN_FT_OVER25_PROJ)
-    4) Last-3 FT form guard from stored fixtures
+    Pure Football Over 2.5 FT Matrix Gate:
+    1) Projected FT total goals >= MIN_FT_OVER25_PROJ (default 2.65)
+    2) Over 2.5 FT confidence >= MIN_FT_OVER25_CONF (default 55.0%)
+    3) Combined Last-3 match total pace supports Over 2.5 FT
     """
     idx = float(row.get("matrix_index") or 0.0)
     p1 = float(row.get("prob_1") or 40.0)
     px = float(row.get("prob_x") or 25.0)
     p2 = float(row.get("prob_2") or 40.0)
-    h1_total_proj = float(row.get("h1_total_proj") or 0.0)
     ft_total_proj = float(row.get("ft_total_proj") or 0.0)
+    ft_conf = float(row.get("ft_conf") or 0.0)
     ft_line = float(row.get("ft_line") or 2.5)
 
     favor_home = p1 >= p2
-    direct_win_side = "1" if favor_home else "2"
-    fav_prob = p1 if favor_home else p2
-    target_pot = home_pot if favor_home else away_pot
-    target_line = _parse_line(target_pot) or (ft_line / 2.0)
+    side_label = "HOME" if favor_home else "AWAY"
 
     h_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), False)
     a_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), False)
-    target_l3 = h_l3 if favor_home else a_l3
 
     reasons = []
     blocked = False
 
-    # 1. Over 0.5 HT check
-    if h1_total_proj < MIN_H1_OVER05_PROJ:
-        blocked = True
-        reasons.append(f"h1_low({h1_total_proj:.2f})")
-
-    # 2. Direct lean check
-    if fav_prob < MIN_DIRECT_WIN_PROB:
-        blocked = True
-        reasons.append(f"weak_lean({direct_win_side}:{fav_prob:.0f}%)")
-    if px > MAX_DRAW_PROB:
-        blocked = True
-        reasons.append(f"draw_risk(X:{px:.0f}%)")
-
-    # 3. Over 2.5 FT check
+    # 1. Projected FT Goals check
     if ft_total_proj < MIN_FT_OVER25_PROJ:
         blocked = True
-        reasons.append(f"ft_low({ft_total_proj:.2f})")
+        reasons.append(f"ft_proj_low({ft_total_proj:.2f}<{MIN_FT_OVER25_PROJ:.2f})")
 
-    # 4. Last-3 FT form check
+    # 2. Over 2.5 FT Confidence check
+    if ft_conf < MIN_FT_OVER25_CONF:
+        blocked = True
+        reasons.append(f"ft_conf_low({ft_conf:.1f}%<{MIN_FT_OVER25_CONF:.1f}%)")
+
+    # 3. Last-3 combined match goal pace check
     l3_tag = "L3_NONE"
-    if target_l3 and target_l3.get("n", 0) > 0:
-        l3_avg = float(target_l3["avg_for"])
-        l3_gap = round(l3_avg - target_line, 2)
-        l3_tag = f"L3({l3_avg:.2f}/{target_l3['avg_ag']:.2f},gap={l3_gap:+.2f})"
+    if h_l3 and a_l3 and h_l3.get("n", 0) > 0 and a_l3.get("n", 0) > 0:
+        combined_l3_pace = round((h_l3["avg_total"] + a_l3["avg_total"]) / 2.0, 2)
+        l3_gap = round(combined_l3_pace - ft_line, 2)
+        l3_tag = f"L3_PACE({combined_l3_pace:.2f},gap={l3_gap:+.2f})"
         if l3_gap <= MIN_LAST3_GAP_MARGIN:
             blocked = True
-            reasons.append("last3_below_target")
+            reasons.append("last3_pace_low")
 
     decision = "BLOCKED" if blocked else "KEEP"
-    side_label = "HOME" if favor_home else "AWAY"
-    tier = "MATRIX_MODEL" if not blocked else "SKIP_MATRIX"
-    reason_str = ",".join(reasons) if reasons else "passed_model_gate"
+    tier = "OVER25_MATRIX" if not blocked else "SKIP_MATRIX"
+    reason_str = ",".join(reasons) if reasons else "passed_over25_gate"
     remark = (
         f"{decision}[{tier}/{side_label}] | IDX {idx:+.2f} | "
-        f"LEAN:{direct_win_side}({fav_prob:.0f}%) X:{px:.0f}% | "
-        f"HT:{h1_total_proj:.2f} FT:{ft_total_proj:.2f} | "
-        f"MODEL_ONLY | {l3_tag} | {reason_str}"
+        f"1:{p1:.0f}% X:{px:.0f}% 2:{p2:.0f}% | "
+        f"PROJ_FT:{ft_total_proj:.2f} (O2.5 {ft_conf:.1f}%) | "
+        f"{l3_tag} | {reason_str}"
     )
     return {
         "blocked": blocked,
         "decision": decision,
-        "direct_win_side": direct_win_side,
+        "direct_win_side": "1" if favor_home else "2",
         "remarks": remark,
     }
