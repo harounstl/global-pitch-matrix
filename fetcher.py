@@ -22,11 +22,14 @@ API_BASE = (
     .strip()
     .rstrip("/")
 )
+# Auto-correct if root domain was entered without api. subdomain or /v4 path
+if API_BASE in ("https://football-data.org", "http://football-data.org"):
+    API_BASE = "https://football-data.org"
+
 API_KEY = os.getenv("FOOTBALL_DATA_KEY", "").strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
 
 # football-data.org free tier allows 10 requests/minute (unlimited daily).
-# Set a high safety ceiling (e.g., 5000/day) so existing quota guards never block normal syncs.
 SYNC_DAILY_QUOTA_LIMIT = int(os.getenv("SYNC_DAILY_QUOTA_LIMIT", "5000"))
 SYNC_QUOTA_STOP_PCT = float(os.getenv("SYNC_QUOTA_STOP_PCT", "90"))
 QUOTA_STOP_RATIO = max(0.0, min(1.0, SYNC_QUOTA_STOP_PCT / 100.0))
@@ -82,7 +85,7 @@ def get_quota_status() -> dict:
         conn.close()
 
     used = int(row["calls_used"] if row else 0)
-    limit = int(row["daily_limit"] if row else SYNC_DAILY_QUOTA_LIMIT)
+    limit = max(int(row["daily_limit"] if row else 0), SYNC_DAILY_QUOTA_LIMIT)
     updated_at = row["updated_at"] if row else None
     ratio = (used / limit) if limit > 0 else 0.0
     pct_used = round(ratio * 100.0, 1)
@@ -91,6 +94,8 @@ def get_quota_status() -> dict:
 
     return {
         "provider": "football-data.org",
+        "base_url": API_BASE,
+        "key_configured": bool(API_KEY),
         "day_utc": day,
         "calls_used": used,
         "daily_limit": limit,
@@ -118,11 +123,11 @@ def _record_api_call() -> dict:
     try:
         _ensure_quota_table(conn)
         row = conn.execute(
-            "SELECT calls_used, daily_limit FROM api_quota_daily WHERE day_utc = ?",
+            "SELECT calls_used FROM api_quota_daily WHERE day_utc = ?",
             (day,),
         ).fetchone()
         used = int(row["calls_used"] if row else 0) + 1
-        limit = int(row["daily_limit"] if row else SYNC_DAILY_QUOTA_LIMIT)
+        limit = SYNC_DAILY_QUOTA_LIMIT
         conn.execute(
             """
             INSERT INTO api_quota_daily (day_utc, calls_used, daily_limit, updated_at)
@@ -166,7 +171,6 @@ def _to_utc_iso(raw_date: str) -> str:
 def _parse_football_data_match(item: dict) -> dict | None:
     home_team = item.get("homeTeam") or {}
     away_team = item.get("awayTeam") or {}
-    # Skip TBD knockout matches where teams aren't assigned yet
     if not home_team.get("id") or not away_team.get("id"):
         return None
 
@@ -234,11 +238,12 @@ def fetch_matches_range(date_from: str, date_to: str) -> list[dict]:
         f"{API_BASE}/matches",
         headers=headers,
         params={"dateFrom": date_from, "dateTo": date_to},
-        timeout=20,
+        timeout=25,
     )
     if resp.status_code == 429:
         raise RuntimeError("football-data.org rate limit reached (10 calls/min). Wait 60s and retry.")
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(f"football-data.org HTTP {resp.status_code}: {resp.text[:300]}")
     _record_api_call()
 
     data = resp.json()
@@ -261,6 +266,22 @@ def fetch_matches_range(date_from: str, date_to: str) -> list[dict]:
     return parsed
 
 
+def _purge_stale_other_api_games(valid_league_ids: set[int]) -> None:
+    """Removes leftover non-FT fixtures from previous API providers so live cards stay clean."""
+    if not valid_league_ids:
+        return
+    conn = get_conn()
+    try:
+        placeholders = ",".join("?" for _ in valid_league_ids)
+        conn.execute(
+            f"DELETE FROM games WHERE status_short != 'FT' AND league_id NOT IN ({placeholders})",
+            tuple(valid_league_ids),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _capture_matrix_immediately() -> int:
     from engine import compute_predictions
     preds = compute_predictions()
@@ -278,7 +299,6 @@ def sync_all(date_str: str | None = None, days_span: int = 2, history_days: int 
         if date_str
         else datetime.now(EAT_TZ)
     )
-    # football-data.org allows up to a 10-day window per /matches call
     safe_history = min(max(1, history_days), 7)
     safe_future = min(max(1, days_span), 2)
     date_from = (base_dt - timedelta(days=safe_history)).strftime("%Y-%m-%d")
@@ -311,6 +331,9 @@ def sync_all(date_str: str | None = None, days_span: int = 2, history_days: int 
 
     quota_before = _assert_quota_available()
     games = fetch_matches_range(date_from, date_to)
+    valid_leagues = {g["league_id"] for g in games if g.get("league_id")}
+    _purge_stale_other_api_games(valid_leagues)
+
     for g in games:
         upsert_game(g)
 
