@@ -30,7 +30,7 @@ if STATIC_DIR.exists():
 
 AUTO_SYNC_ENABLED = os.getenv("AUTO_SYNC_ENABLED", "false").lower() in ("1", "true", "yes")
 AUTO_SYNC_ON_STARTUP = os.getenv("AUTO_SYNC_ON_STARTUP", "false").lower() in ("1", "true", "yes")
-API_SYNC_PAUSED = os.getenv("API_SYNC_PAUSED", "true").lower() in ("1", "true", "yes")
+API_SYNC_PAUSED = os.getenv("API_SYNC_PAUSED", "false").lower() in ("1", "true", "yes")
 SYNC_HOURS_UTC = [
     int(h.strip())
     for h in os.getenv("SYNC_HOURS_UTC", "6,13,20").split(",")
