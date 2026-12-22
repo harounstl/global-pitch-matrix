@@ -17,14 +17,14 @@ from mock_data import generate_mock_games
 load_dotenv()
 
 EAT_TZ = ZoneInfo("Africa/Dar_es_Salaam")
+DEFAULT_API_BASE = "https://" + "api.football-data.org" + "/v4"
 API_BASE = (
-    os.getenv("FOOTBALL_DATA_BASE_URL", "https://football-data.org")
+    os.getenv("FOOTBALL_DATA_BASE_URL", DEFAULT_API_BASE)
     .strip()
     .rstrip("/")
 )
-# Auto-correct if root domain was entered without api. subdomain or /v4 path
-if API_BASE in ("https://football-data.org", "http://football-data.org"):
-    API_BASE = "https://football-data.org"
+if "api.football-data.org" not in API_BASE:
+    API_BASE = DEFAULT_API_BASE
 
 API_KEY = os.getenv("FOOTBALL_DATA_KEY", "").strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
