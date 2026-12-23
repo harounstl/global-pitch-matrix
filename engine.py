@@ -644,7 +644,6 @@ def _sync_snapshots(conn, rows_to_sync: list):
                 params,
             )
 
-    # Roll older ACTIVE_24H snapshots into ARCHIVE on every run
     cutoff_ts = now_dt.timestamp() - 86400
     stale_rows = conn.execute(
         "SELECT snapshot_id, game_date, status_short FROM investigation_snapshots WHERE bucket = 'ACTIVE_24H'"
@@ -657,7 +656,6 @@ def _sync_snapshots(conn, rows_to_sync: list):
                 (s["snapshot_id"],),
             )
 
-    # Backfill settled FT scores from prediction_ledger without mutating finalized rows
     settled = conn.execute(
         """
         SELECT game_id, actual_h1_total, actual_ft_total, h1_result, ft_result, settled_at
@@ -767,10 +765,16 @@ def compute_predictions() -> list:
                 history_backed.append(row)
 
         history_backed.sort(key=lambda x: x["overall_conf"], reverse=True)
-        for idx, r in enumerate(history_backed):
+        baseline_rows.sort(
+            key=lambda x: (x.get("overall_conf") or 0.0, abs(x.get("matrix_index") or 0.0)),
+            reverse=True,
+        )
+
+        # Combine history-backed first, then backfill remaining TOP_5 / TOP_10 / OVERALL tiers from baseline
+        results = history_backed + baseline_rows
+        for idx, r in enumerate(results):
             r["rank_tier"] = "TOP_5" if idx < 5 else ("TOP_10" if idx < 10 else "OVERALL")
 
-        results = history_backed + baseline_rows
         conn.execute("DELETE FROM predictions")
         if results:
             conn.executemany(
