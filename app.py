@@ -14,6 +14,7 @@ from db import get_conn, init_db
 from engine import (
     _is_demo_game_id,
     compute_predictions,
+    compute_rank_score,
     compute_side_potential_ft_over,
     get_match_detail,
 )
@@ -240,6 +241,11 @@ def api_predictions(
         item["away_potential_ft_over"] = compute_side_potential_ft_over(
             item.get("ft_line"), item.get("matrix_index"), item.get("prob_2"), item.get("prob_1"), False
         )
+        has_hist = (
+            (item.get("home_last5_sample") or 0) >= 4
+            and (item.get("away_last5_sample") or 0) >= 4
+        )
+        item["rank_score"] = compute_rank_score(item, history_backed=has_hist)
         items.append(item)
 
     query_str = (q or "").strip().lower()
@@ -253,12 +259,32 @@ def api_predictions(
         ]
 
     sort_key = (sort or "overall").lower()
-    if sort_key == "h1":
-        items.sort(key=lambda x: x.get("h1_conf") or 0, reverse=True)
-    elif sort_key == "ft":
-        items.sort(key=lambda x: x.get("ft_conf") or 0, reverse=True)
+    if sort_key in ("h1", "h1_over", "1h"):
+        items.sort(
+            key=lambda x: (
+                x.get("h1_conf") or 0.0,
+                x.get("h1_total_proj") or 0.0,
+                abs(x.get("matrix_index") or 0.0),
+            ),
+            reverse=True,
+        )
+    elif sort_key in ("ft", "ft_over"):
+        items.sort(
+            key=lambda x: (
+                x.get("ft_conf") or 0.0,
+                x.get("ft_total_proj") or 0.0,
+                abs(x.get("matrix_index") or 0.0),
+            ),
+            reverse=True,
+        )
     else:
-        items.sort(key=lambda x: x.get("overall_conf") or 0, reverse=True)
+        items.sort(
+            key=lambda x: (
+                x.get("rank_score") or 0.0,
+                x.get("overall_conf") or 0.0,
+            ),
+            reverse=True,
+        )
 
     tier_upper = (tier or "OVERALL").upper()
     if tier_upper == "TOP_5":
@@ -362,7 +388,6 @@ def export_ledger(include_blocked: bool = Query(default=False)):
 
     csv_rows = _build_csv_rows(rows, allow_blocked=include_blocked)
     if not csv_rows and not include_blocked:
-        # Fallback so the exported ledger isn't header-only when all rows are remarked/blocked
         csv_rows = _build_csv_rows(rows, allow_blocked=True)
 
     output = io.StringIO()
