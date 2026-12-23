@@ -32,6 +32,7 @@ API_KEY = (
     or ""
 ).strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
+REQUEST_TIMEOUT_SEC = float(os.getenv("API_SYNC_TIMEOUT_SEC", "12"))
 
 EXCLUDED_COUNTRIES = {"japan", "australia"}
 EXCLUDED_LEAGUE_KEYWORDS = (
@@ -186,7 +187,7 @@ def fetch_matches_range(date_from: str, date_to: str) -> list[dict]:
             f"{API_BASE}/fixtures",
             headers=headers,
             params={"date": day_str, "timezone": "UTC"},
-            timeout=25,
+            timeout=REQUEST_TIMEOUT_SEC,
         )
         if resp.status_code == 429:
             raise RuntimeError("API-Sports rate limit reached. Wait and retry.")
@@ -250,8 +251,8 @@ def sync_all(date_str: str | None = None, days_span: int = 1, history_days: int 
         if date_str
         else datetime.now(EAT_TZ)
     )
-    safe_history = min(max(0, history_days), 7)
-    safe_future = min(max(0, days_span), 3)
+    safe_history = min(max(0, history_days), 2)
+    safe_future = min(max(0, days_span), 1)
     date_from = (base_dt - timedelta(days=safe_history)).strftime("%Y-%m-%d")
     date_to = (base_dt + timedelta(days=safe_future)).strftime("%Y-%m-%d")
 
