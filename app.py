@@ -227,7 +227,7 @@ def api_predictions(
         if _is_demo_game_id(item.get("game_id")):
             continue
         if is_restricted_fixture(
-            item.get("country"), item.get("league_name"), item.get("home_team"), item.get("away_team")
+            item.get("country"), item.get("league_name"), item.get("home_team"), item.get("away_team"), item.get("league_id")
         ):
             continue
         remark = ledger_remarks.get(item.get("game_id"), "")
@@ -321,7 +321,7 @@ def api_ledger(
         if _is_demo_game_id(row.get("game_id")):
             continue
         if is_restricted_fixture(
-            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
+            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team"), row.get("league_id")
         ):
             continue
         if not include_blocked and _is_blocked_remark(row.get("remarks")):
@@ -337,6 +337,34 @@ def export_ledger(include_blocked: bool = Query(default=False)):
     rows = conn.execute("SELECT * FROM prediction_ledger ORDER BY game_date DESC").fetchall()
     conn.close()
 
+    def _build_csv_rows(raw_rows, allow_blocked: bool) -> list[dict]:
+        built = []
+        for r in raw_rows:
+            row = dict(r)
+            if _is_demo_game_id(row.get("game_id")):
+                continue
+            if is_restricted_fixture(
+                row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team"), row.get("league_id")
+            ):
+                continue
+            remark = row.get("remarks") or ""
+            if not allow_blocked and _is_blocked_remark(remark):
+                continue
+            row["HOME POTENTIAL FT OVER"] = row.get("home_potential_ft_over") or compute_side_potential_ft_over(
+                row.get("ft_line"), row.get("matrix_index"), row.get("prob_1"), row.get("prob_2"), True
+            )
+            row["AWAY POTENTIAL FT OVER"] = row.get("away_potential_ft_over") or compute_side_potential_ft_over(
+                row.get("ft_line"), row.get("matrix_index"), row.get("prob_2"), row.get("prob_1"), False
+            )
+            row["REMARKS"] = remark
+            built.append(row)
+        return built
+
+    csv_rows = _build_csv_rows(rows, allow_blocked=include_blocked)
+    if not csv_rows and not include_blocked:
+        # Fallback so the exported ledger isn't header-only when all rows are remarked/blocked
+        csv_rows = _build_csv_rows(rows, allow_blocked=True)
+
     output = io.StringIO()
     columns = [
         "game_id", "game_date", "league_name", "country", "home_team", "away_team",
@@ -348,24 +376,7 @@ def export_ledger(include_blocked: bool = Query(default=False)):
     ]
     writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
-    for r in rows:
-        row = dict(r)
-        if _is_demo_game_id(row.get("game_id")):
-            continue
-        if is_restricted_fixture(
-            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
-        ):
-            continue
-        remark = row.get("remarks") or ""
-        if not include_blocked and _is_blocked_remark(remark):
-            continue
-        row["HOME POTENTIAL FT OVER"] = row.get("home_potential_ft_over") or compute_side_potential_ft_over(
-            row.get("ft_line"), row.get("matrix_index"), row.get("prob_1"), row.get("prob_2"), True
-        )
-        row["AWAY POTENTIAL FT OVER"] = row.get("away_potential_ft_over") or compute_side_potential_ft_over(
-            row.get("ft_line"), row.get("matrix_index"), row.get("prob_2"), row.get("prob_1"), False
-        )
-        row["REMARKS"] = remark
+    for row in csv_rows:
         writer.writerow(row)
 
     output.seek(0)
@@ -419,7 +430,7 @@ def _query_archive_snapshots(
         if _is_demo_game_id(row.get("game_id")):
             continue
         if is_restricted_fixture(
-            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team")
+            row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team"), row.get("league_id")
         ):
             continue
         out.append(row)
