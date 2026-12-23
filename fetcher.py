@@ -57,6 +57,10 @@ STATUS_MAP = {
 }
 
 
+class QuotaGuardError(RuntimeError):
+    """Compatibility exception kept for callers importing QuotaGuardError."""
+
+
 def get_quota_status() -> dict:
     """Kept for compatibility with callers expecting quota metadata."""
     return {
