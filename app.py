@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from db import get_conn, init_db
@@ -45,6 +45,9 @@ _last_scheduled_slot: str | None = None
 
 _sync_state_lock = threading.Lock()
 _sync_running = False
+_last_sync_error: str | None = None
+_last_sync_summary: dict | None = None
+_last_sync_at_utc: str | None = None
 
 
 def _is_blocked_remark(remark: str | None) -> bool:
@@ -64,8 +67,8 @@ def _next_sync_utc(now_utc: datetime) -> datetime | None:
     return None
 
 
-def _run_guarded_sync(source: str) -> dict:
-    global _sync_running
+def _run_guarded_sync(source: str, wait_if_running: bool = False) -> dict:
+    global _sync_running, _last_sync_error, _last_sync_summary, _last_sync_at_utc
     if API_SYNC_PAUSED:
         raise HTTPException(
             status_code=503,
@@ -77,16 +80,73 @@ def _run_guarded_sync(source: str) -> dict:
         )
     with _sync_state_lock:
         if _sync_running:
-            raise HTTPException(
-                status_code=409,
-                detail={"sync_in_progress": True, "source": source, "message": "Sync already in progress"},
-            )
+            if not wait_if_running:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"sync_in_progress": True, "source": source, "message": "Sync already in progress"},
+                )
+            return {"status": "already_running", "source": source}
         _sync_running = True
+        _last_sync_error = None
     try:
-        return sync_all()
+        summary = sync_all()
+        with _sync_state_lock:
+            _last_sync_summary = summary
+            _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
+            _last_sync_error = None
+        return summary
+    except Exception as exc:
+        with _sync_state_lock:
+            _last_sync_error = str(exc)
+            _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
+        raise
     finally:
         with _sync_state_lock:
             _sync_running = False
+
+
+def _launch_background_sync(source: str) -> bool:
+    global _sync_running, _last_sync_error
+    if API_SYNC_PAUSED:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "paused": True,
+                "source": source,
+                "message": "API sync is paused (API_SYNC_PAUSED=true). Using MODEL_ONLY / Postgres data.",
+            },
+        )
+    with _sync_state_lock:
+        if _sync_running:
+            return False
+        _sync_running = True
+        _last_sync_error = None
+
+    def _worker():
+        global _sync_running, _last_sync_error, _last_sync_summary, _last_sync_at_utc
+        try:
+            summary = sync_all()
+            with _sync_state_lock:
+                _last_sync_summary = summary
+                _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
+                _last_sync_error = None
+        except QuotaGuardError as exc:
+            with _sync_state_lock:
+                _last_sync_error = f"Quota guard: {exc}"
+                _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
+            print(f"[SYNC-{source.upper()}] Quota guard: {exc}")
+        except Exception as exc:
+            with _sync_state_lock:
+                _last_sync_error = str(exc)
+                _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
+            print(f"[SYNC-{source.upper()}] Error: {exc}")
+        finally:
+            with _sync_state_lock:
+                _sync_running = False
+
+    t = threading.Thread(target=_worker, name=f"pitch-sync-{source}", daemon=True)
+    t.start()
+    return True
 
 
 def _scheduler_loop() -> None:
@@ -104,12 +164,10 @@ def _scheduler_loop() -> None:
                 if quota.get("blocked"):
                     print(f"[AUTO-SYNC] Skipped slot {slot_key}: quota at {quota.get('pct_used')}%")
                 else:
-                    summary = _run_guarded_sync("scheduler")
-                    print(f"[AUTO-SYNC] Completed slot {slot_key}: {summary}")
+                    started = _launch_background_sync("scheduler")
+                    print(f"[AUTO-SYNC] Slot {slot_key} started={started}")
         except HTTPException as exc:
             print(f"[AUTO-SYNC] Guarded skip: {exc.detail}")
-        except QuotaGuardError as exc:
-            print(f"[AUTO-SYNC] Quota guard blocked sync: {exc}")
         except Exception as exc:
             print(f"[AUTO-SYNC] Error: {exc}")
         time.sleep(60)
@@ -141,20 +199,12 @@ def on_startup():
             print("Startup sync skipped: API_SYNC_PAUSED=true and games table is empty.")
     elif count == 0:
         try:
-            _run_guarded_sync("startup_empty")
-        except HTTPException as exc:
-            print(f"Initial sync guarded: {exc.detail}")
-        except QuotaGuardError as exc:
-            print(f"Initial sync blocked by quota guard: {exc}")
+            _launch_background_sync("startup_empty")
         except Exception as exc:
             print(f"Initial sync skipped/failed on startup: {exc}")
     elif AUTO_SYNC_ON_STARTUP:
         try:
-            _run_guarded_sync("startup")
-        except HTTPException as exc:
-            print(f"Startup sync guarded: {exc.detail}")
-        except QuotaGuardError as exc:
-            print(f"Startup sync blocked by quota guard: {exc}")
+            _launch_background_sync("startup")
         except Exception as exc:
             print(f"Startup sync skipped/failed: {exc}")
     else:
@@ -180,10 +230,18 @@ def api_quota():
     now_utc = datetime.now(timezone.utc)
     next_run = _next_sync_utc(now_utc) if (AUTO_SYNC_ENABLED and not API_SYNC_PAUSED) else None
     status = get_quota_status()
+    with _sync_state_lock:
+        running = _sync_running
+        last_err = _last_sync_error
+        last_summary = _last_sync_summary
+        last_at = _last_sync_at_utc
     status.update({
         "auto_sync_enabled": AUTO_SYNC_ENABLED,
         "api_sync_paused": API_SYNC_PAUSED,
-        "sync_running": _sync_running,
+        "sync_running": running,
+        "last_sync_error": last_err,
+        "last_sync_at_utc": last_at,
+        "last_sync_summary": last_summary,
         "sync_hours_utc": SYNC_HOURS_UTC,
         "next_sync_utc": next_run.isoformat() if next_run else None,
     })
@@ -309,18 +367,23 @@ def api_sync(x_sync_token: str | None = Header(default=None)):
     if SYNC_TOKEN and x_sync_token != SYNC_TOKEN:
         raise HTTPException(status_code=401, detail="Invalid sync token")
     try:
-        summary = _run_guarded_sync("manual")
-        if summary.get("blocked_by_quota"):
-            raise HTTPException(status_code=429, detail=summary)
-        return {
-            "status": "ok",
-            "sync": summary,
-            "predictions_count": summary.get("matrix_captured", 0),
-        }
-    except QuotaGuardError as exc:
-        raise HTTPException(
-            status_code=429,
-            detail={"blocked_by_quota": True, "message": str(exc), "quota": get_quota_status()},
+        started = _launch_background_sync("manual")
+        if not started:
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "status": "already_running",
+                    "sync_running": True,
+                    "message": "Sync already in progress",
+                },
+            )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "started",
+                "sync_running": True,
+                "message": "Background sync started; poll /api/quota until sync_running is false.",
+            },
         )
     except HTTPException:
         raise
