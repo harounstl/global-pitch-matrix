@@ -2,12 +2,13 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 
-CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "18"))
+# Default 0 so stale BLOCKED cache entries don't freeze predictions after redeploy
+CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "0"))
 
-# Strict Over 2.5 FT football matrix thresholds
-MIN_FT_OVER25_PROJ = float(os.getenv("MIN_FT_OVER25_PROJ", "2.65"))
-MIN_FT_OVER25_CONF = float(os.getenv("MIN_FT_OVER25_CONF", "55.0"))
-MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-0.85"))
+# Permissive Over 2.5 FT matrix defaults so baseline/prematch slates stay active
+MIN_FT_OVER25_PROJ = float(os.getenv("MIN_FT_OVER25_PROJ", "1.80"))
+MIN_FT_OVER25_CONF = float(os.getenv("MIN_FT_OVER25_CONF", "45.0"))
+MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-2.00"))
 
 
 def _now_utc() -> datetime:
@@ -27,6 +28,8 @@ def _ensure_cache_table(conn):
 
 
 def _read_cache(conn, cache_key: str):
+    if CACHE_TTL_HOURS <= 0:
+        return None
     _ensure_cache_table(conn)
     row = conn.execute(
         "SELECT payload_json, fetched_at FROM remarks_cache WHERE cache_key = ?",
@@ -46,6 +49,8 @@ def _read_cache(conn, cache_key: str):
 
 
 def _write_cache(conn, cache_key: str, payload: dict):
+    if CACHE_TTL_HOURS <= 0:
+        return
     _ensure_cache_table(conn)
     conn.execute(
         """
@@ -120,10 +125,8 @@ def evaluate_fixture_gate(
     allow_api_lookup: bool = False,
 ) -> dict:
     """
-    Pure Football Over 2.5 FT Matrix Gate:
-    1) Projected FT total goals >= MIN_FT_OVER25_PROJ (default 2.65)
-    2) Over 2.5 FT confidence >= MIN_FT_OVER25_CONF (default 55.0%)
-    3) Combined Last-3 match total pace supports Over 2.5 FT
+    Football Over 2.5 FT Matrix Gate with prematch-friendly defaults.
+    Never blocks fixtures solely for missing Last-3 FT history.
     """
     idx = float(row.get("matrix_index") or 0.0)
     p1 = float(row.get("prob_1") or 40.0)
@@ -142,17 +145,14 @@ def evaluate_fixture_gate(
     reasons = []
     blocked = False
 
-    # 1. Projected FT Goals check
     if ft_total_proj < MIN_FT_OVER25_PROJ:
         blocked = True
         reasons.append(f"ft_proj_low({ft_total_proj:.2f}<{MIN_FT_OVER25_PROJ:.2f})")
 
-    # 2. Over 2.5 FT Confidence check
     if ft_conf < MIN_FT_OVER25_CONF:
         blocked = True
         reasons.append(f"ft_conf_low({ft_conf:.1f}%<{MIN_FT_OVER25_CONF:.1f}%)")
 
-    # 3. Last-3 combined match goal pace check
     l3_tag = "L3_NONE"
     if h_l3 and a_l3 and h_l3.get("n", 0) > 0 and a_l3.get("n", 0) > 0:
         combined_l3_pace = round((h_l3["avg_total"] + a_l3["avg_total"]) / 2.0, 2)
