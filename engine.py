@@ -78,6 +78,29 @@ def _half_step(val: float) -> float:
     return max(0.5, math.floor(val) + 0.5)
 
 
+def compute_rank_score(row: dict, history_backed: bool = False) -> float:
+    """
+    Composite score for Top 5 / Top 10 / Overall ranking so ties in flat
+    prematch ft_conf still separate fixtures by index, goal edge, and 1X2 spread.
+    """
+    overall = float(row.get("overall_conf") or 0.0)
+    idx_mag = min(abs(float(row.get("matrix_index") or 0.0)), 25.0)
+    ft_edge = max(-1.5, min(2.5, float(row.get("ft_total_proj") or 0.0) - FIXED_FT_LINE))
+    p1 = float(row.get("prob_1") or 0.0)
+    px = float(row.get("prob_x") or 0.0)
+    p2 = float(row.get("prob_2") or 0.0)
+    decisive_spread = max(0.0, max(p1, p2) - px)
+    history_bonus = 12.0 if history_backed else 0.0
+    return round(
+        overall
+        + history_bonus
+        + (idx_mag * 0.85)
+        + (ft_edge * 4.5)
+        + (decisive_spread * 0.15),
+        4,
+    )
+
+
 def compute_side_potential_ft_over(
     ft_line: float | None,
     matrix_index: float | None,
@@ -723,6 +746,7 @@ def compute_predictions() -> list:
                 )
                 row["blocked"] = gate["blocked"]
                 row["remarks"] = gate["remarks"]
+                row["_rank_score"] = compute_rank_score(row, history_backed=False)
                 ledger_candidates.append(row)
                 if not gate["blocked"]:
                     baseline_rows.append(row)
@@ -760,17 +784,14 @@ def compute_predictions() -> list:
             gate = evaluate_fixture_gate(conn, row, home_pot, away_pot, allow_api_lookup=allow_api)
             row["blocked"] = gate["blocked"]
             row["remarks"] = gate["remarks"]
+            row["_rank_score"] = compute_rank_score(row, history_backed=True)
             ledger_candidates.append(row)
             if not gate["blocked"]:
                 history_backed.append(row)
 
-        history_backed.sort(key=lambda x: x["overall_conf"], reverse=True)
-        baseline_rows.sort(
-            key=lambda x: (x.get("overall_conf") or 0.0, abs(x.get("matrix_index") or 0.0)),
-            reverse=True,
-        )
+        history_backed.sort(key=lambda x: x.get("_rank_score", 0.0), reverse=True)
+        baseline_rows.sort(key=lambda x: x.get("_rank_score", 0.0), reverse=True)
 
-        # Combine history-backed first, then backfill remaining TOP_5 / TOP_10 / OVERALL tiers from baseline
         results = history_backed + baseline_rows
         for idx, r in enumerate(results):
             r["rank_tier"] = "TOP_5" if idx < 5 else ("TOP_10" if idx < 10 else "OVERALL")
