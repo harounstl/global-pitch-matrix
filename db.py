@@ -289,6 +289,29 @@ def init_db():
     conn.close()
 
 
+def get_db_diagnostics() -> dict:
+    conn = get_conn()
+    try:
+        tables = [
+            "games",
+            "predictions",
+            "prediction_ledger",
+            "remarks_cache",
+            "investigation_snapshots",
+        ]
+        counts = {}
+        for t in tables:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {t}").fetchone()
+            counts[t] = row["cnt"] if isinstance(row, dict) else row[0]
+        return {
+            "backend": "postgres" if conn.is_postgres else "sqlite",
+            "schema": conn.schema if conn.is_postgres else "main",
+            "counts": counts,
+        }
+    finally:
+        conn.close()
+
+
 def upsert_game(game: dict, conn=None):
     own_conn = conn is None
     if own_conn:
