@@ -6,6 +6,8 @@ let currentTier = "TOP_5";
 let currentSort = "overall";
 let searchQuery = "";
 let fixtureDateFilter = "";
+let selectedFixtureCountry = "ALL";
+let selectedFixtureLeague = "ALL";
 let cachedPredictions = [];
 let cachedFixtures = [];
 let activeDrawerGameId = null;
@@ -283,10 +285,7 @@ async function fetchFixtures() {
   }
 }
 
-function renderFixturesCalendar() {
-  const el = document.getElementById("fixtures-calendar-list");
-  if (!el) return;
-
+function getFilteredFixturesBase() {
   let items = [...cachedFixtures];
   if (fixtureDateFilter) {
     items = items.filter(f => formatEatDayKey(f.game_date) === fixtureDateFilter);
@@ -301,20 +300,117 @@ function renderFixturesCalendar() {
         (f.country || "").toLowerCase().includes(q)
     );
   }
+  return items;
+}
 
-  if (!items.length) {
+function selectFixtureCountry(country) {
+  selectedFixtureCountry = country;
+  selectedFixtureLeague = "ALL";
+  renderFixturesCalendar();
+}
+
+function selectFixtureLeague(league) {
+  selectedFixtureLeague = league;
+  renderFixturesCalendar();
+}
+
+function renderFixturesCalendar() {
+  const el = document.getElementById("fixtures-calendar-list");
+  if (!el) return;
+
+  const baseItems = getFilteredFixturesBase();
+  if (!baseItems.length) {
     el.innerHTML = `<div class="pred-card"><p class="q-line">No scheduled (NS) fixtures found for this filter.</p></div>`;
     return;
   }
 
-  const groups = new Map();
-  for (const f of items) {
-    const day = formatEatDayKey(f.game_date);
-    if (!groups.has(day)) groups.set(day, []);
-    groups.get(day).push(f);
+  const countryCounts = new Map();
+  for (const f of baseItems) {
+    const c = (f.country || "International").trim() || "International";
+    countryCounts.set(c, (countryCounts.get(c) || 0) + 1);
+  }
+  const sortedCountries = Array.from(countryCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+  if (selectedFixtureCountry !== "ALL" && !countryCounts.has(selectedFixtureCountry)) {
+    selectedFixtureCountry = "ALL";
+    selectedFixtureLeague = "ALL";
   }
 
-  el.innerHTML = Array.from(groups.entries()).map(([day, games]) => `
+  const countryItems = selectedFixtureCountry === "ALL"
+    ? baseItems
+    : baseItems.filter(f => ((f.country || "International").trim() || "International") === selectedFixtureCountry);
+
+  const leagueCounts = new Map();
+  for (const f of countryItems) {
+    const l = (f.league_name || "League").trim() || "League";
+    leagueCounts.set(l, (leagueCounts.get(l) || 0) + 1);
+  }
+  const sortedLeagues = Array.from(leagueCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+  if (selectedFixtureLeague !== "ALL" && !leagueCounts.has(selectedFixtureLeague)) {
+    selectedFixtureLeague = "ALL";
+  }
+
+  const visibleMatches = selectedFixtureLeague === "ALL"
+    ? countryItems
+    : countryItems.filter(f => ((f.league_name || "League").trim() || "League") === selectedFixtureLeague);
+
+  const dayGroups = new Map();
+  for (const g of visibleMatches) {
+    const day = formatEatDayKey(g.game_date);
+    if (!dayGroups.has(day)) dayGroups.set(day, []);
+    dayGroups.get(day).push(g);
+  }
+
+  const railHtml = `
+    <aside class="analytics-card country-rail" aria-label="Countries">
+      <button
+        type="button"
+        class="country-btn ${selectedFixtureCountry === "ALL" ? "active" : ""}"
+        onclick="selectFixtureCountry('ALL')"
+      >
+        <span>All Countries</span>
+        <small>${baseItems.length}</small>
+      </button>
+      ${sortedCountries.map(([country, count]) => `
+        <button
+          type="button"
+          class="country-btn ${selectedFixtureCountry === country ? "active" : ""}"
+          onclick="selectFixtureCountry(${JSON.stringify(country)})"
+        >
+          <span>${country}</span>
+          <small>${count}</small>
+        </button>
+      `).join("")}
+    </aside>
+  `;
+
+  const leaguesHtml = `
+    <div class="league-chips" aria-label="Leagues">
+      <button
+        type="button"
+        class="league-chip ${selectedFixtureLeague === "ALL" ? "active" : ""}"
+        onclick="selectFixtureLeague('ALL')"
+      >
+        <span>All Leagues</span>
+        <small>${countryItems.length}</small>
+      </button>
+      ${sortedLeagues.map(([league, count]) => `
+        <button
+          type="button"
+          class="league-chip ${selectedFixtureLeague === league ? "active" : ""}"
+          onclick="selectFixtureLeague(${JSON.stringify(league)})"
+        >
+          <span>${league}</span>
+          <small>${count}</small>
+        </button>
+      `).join("")}
+    </div>
+  `;
+
+  const matchesHtml = Array.from(dayGroups.entries()).map(([day, games]) => `
     <div class="analytics-card" style="margin-bottom: 14px;">
       <div class="section-head">
         <h3>${day} (EAT)</h3>
@@ -336,6 +432,16 @@ function renderFixturesCalendar() {
       `).join("")}
     </div>
   `).join("");
+
+  el.innerHTML = `
+    <div class="fixtures-browser">
+      ${railHtml}
+      <div class="fixtures-main">
+        ${leaguesHtml}
+        ${matchesHtml}
+      </div>
+    </div>
+  `;
 }
 
 function renderPredictions() {
@@ -689,13 +795,15 @@ document.getElementById("search-input").addEventListener("input", e => {
 
 document.getElementById("fixture-date-input").addEventListener("change", e => {
   fixtureDateFilter = e.target.value || "";
-  fetchFixtures();
+  selectedFixtureLeague = "ALL";
+  renderFixturesCalendar();
 });
 
 document.getElementById("fixture-clear-date-btn").addEventListener("click", () => {
   fixtureDateFilter = "";
+  selectedFixtureLeague = "ALL";
   document.getElementById("fixture-date-input").value = "";
-  fetchFixtures();
+  renderFixturesCalendar();
 });
 
 document.getElementById("sync-btn").addEventListener("click", async () => {
