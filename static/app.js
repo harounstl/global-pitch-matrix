@@ -1,7 +1,7 @@
 const NOTIF_KEY = "gpm_temp_log_24h";
 const TTL_24H_MS = 24 * 60 * 60 * 1000;
 
-let activeView = "PREDICTIONS";
+let activeView = "FIXTURES";
 let currentTier = "TOP_5";
 let currentSort = "overall";
 let searchQuery = "";
@@ -241,6 +241,7 @@ async function fetchLive() {
     const games = await res.json();
     captureSeenLive(games);
     const grid = document.getElementById("live-grid");
+    if (!grid) return;
     if (!games.length) {
       grid.innerHTML = `<div class="live-card"><div class="live-meta"><span>No active or upcoming fixtures</span></div></div>`;
       return;
@@ -504,9 +505,10 @@ function setActiveView(viewName) {
   document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.view === viewName);
   });
-  document.getElementById("predictions-view").classList.toggle("hidden", viewName !== "PREDICTIONS");
-  document.getElementById("fixtures-view").classList.toggle("hidden", viewName !== "FIXTURES");
-  if (viewName === "FIXTURES") {
+  const isFixtures = viewName === "FIXTURES";
+  document.getElementById("fixtures-view").classList.toggle("hidden", !isFixtures);
+  document.getElementById("predictions-view").classList.toggle("hidden", isFixtures);
+  if (isFixtures) {
     renderFixturesCalendar();
   } else {
     renderPredictions();
@@ -850,6 +852,7 @@ document.getElementById("drawer-follow-btn").addEventListener("click", () => {
 document.getElementById("drawer-log24-btn").addEventListener("click", logActiveDrawerTo24h);
 
 renderNotifs();
+setActiveView("FIXTURES");
 fetchLive();
 fetchPredictions();
 fetchFixtures();
