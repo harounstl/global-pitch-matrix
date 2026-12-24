@@ -3,7 +3,7 @@ const TTL_24H_MS = 24 * 60 * 60 * 1000;
 
 let activeView = "FIXTURES";
 let currentTier = "TOP_5";
-let qualifiedTier = "ALL";
+let qualifiedTier = "BAND_1_2_TO_2_5";
 let currentSort = "overall";
 let searchQuery = "";
 let fixtureDateFilter = "";
@@ -141,9 +141,9 @@ function renderNotifs() {
     return `
       <div class="last8-row" style="justify-content: space-between; cursor: pointer;" onclick="openMatchDetail(${i.game_id})">
         <div>
-          <strong>${i.home_team}</strong> vs <strong>${i.away_team}</strong>
-          <small class="q-line">(${i.kickoff || ""})</small>
-          <div class="q-line">${snapText}${pctSummary}</div>
+          <strong>${escapeAttr(i.home_team)}</strong> vs <strong>${escapeAttr(i.away_team)}</strong>
+          <small class="q-line">(${escapeAttr(i.kickoff || "")})</small>
+          <div class="q-line">${escapeAttr(snapText)}${escapeAttr(pctSummary)}</div>
         </div>
         <span>
           <small class="q-line" style="margin-right:8px;">${hrsLeft}h left</small>
@@ -272,15 +272,15 @@ async function fetchLive() {
       return `
         <div class="live-card ${isLive ? "is-live" : ""}" onclick="openMatchDetail(${g.game_id})" style="cursor:pointer;">
           <div class="live-meta">
-            <span>${g.country || ""} &bull; ${g.league_name || ""}</span>
-            <span class="status-tag ${isLive ? "live" : ""}">${g.status_short || "NS"}</span>
+            <span>${escapeAttr(g.country || "")} &bull; ${escapeAttr(g.league_name || "")}</span>
+            <span class="status-tag ${isLive ? "live" : ""}">${escapeAttr(g.status_short || "NS")}</span>
           </div>
           <div class="team-row">
-            <span>${g.home_team_name}</span>
+            <span>${escapeAttr(g.home_team_name)}</span>
             <span class="score">${hScore}</span>
           </div>
           <div class="team-row">
-            <span>${g.away_team_name}</span>
+            <span>${escapeAttr(g.away_team_name)}</span>
             <span class="score">${aScore}</span>
           </div>
           <div class="q-line">${isLive ? halfLine : `Kick-off: ${formatEatTime(g.game_date)}`}</div>
@@ -294,7 +294,7 @@ async function fetchLive() {
 
 async function fetchPredictions(tier = currentTier, sort = currentSort) {
   try {
-    const res = await fetch(`/api/predictions?tier=${tier}&sort=${sort}`);
+    const res = await fetch(`/api/predictions?tier=${encodeURIComponent(tier)}&sort=${encodeURIComponent(sort)}`);
     cachedPredictions = await res.json();
     captureSeenPredictions(cachedPredictions);
     renderPredictions();
@@ -317,14 +317,19 @@ async function fetchFixtures() {
 }
 
 async function fetchQualifiedLeagues() {
+  syncQualifiedCsvHref();
+  const el = document.getElementById("qualified-list");
   try {
-    syncQualifiedCsvHref();
     const qs = qualifiedTier === "ALL" ? "" : `?tier=${encodeURIComponent(qualifiedTier)}`;
     const res = await fetch(`/api/qualified-leagues${qs}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     cachedQualified = await res.json();
     renderQualifiedLeagues();
   } catch (err) {
     console.error("Qualified leagues fetch error:", err);
+    if (el) {
+      el.innerHTML = `<div class="pred-card"><p class="q-line">Unable to load qualified leagues right now.</p></div>`;
+    }
   }
 }
 
@@ -461,6 +466,7 @@ function renderFixturesCalendar() {
 
 function renderPredictions() {
   const list = document.getElementById("predictions-list");
+  if (!list) return;
   let items = [...cachedPredictions];
 
   if (searchQuery.trim()) {
@@ -502,7 +508,7 @@ function renderPredictions() {
     return `
       <div class="pred-card" onclick="openMatchDetail(${p.game_id})">
         <div class="pred-league" style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center;">
-          <span>${p.country || ""} &bull; ${p.league_name || ""}</span>
+          <span>${escapeAttr(p.country || "")} &bull; ${escapeAttr(p.league_name || "")}</span>
           <button
             type="button"
             class="follow-btn ${isFollowed ? "active" : ""}"
@@ -513,11 +519,11 @@ function renderPredictions() {
         <div class="pred-time">${formatEatTime(p.game_date)}</div>
 
         <div class="pred-teams">
-          <div class="pred-team-name">${p.home_team}</div>
-          <div class="pred-team-name">${p.away_team}</div>
+          <div class="pred-team-name">${escapeAttr(p.home_team)}</div>
+          <div class="pred-team-name">${escapeAttr(p.away_team)}</div>
           <div class="picks-row">
-            <span class="pick-chip h1">${p.h1_pick} (${p.h1_conf}%)</span>
-            <span class="pick-chip ft">${p.ft_pick} (${p.ft_conf}%)</span>
+            <span class="pick-chip h1">${escapeAttr(p.h1_pick)} (${p.h1_conf}%)</span>
+            <span class="pick-chip ft">${escapeAttr(p.ft_pick)} (${p.ft_conf}%)</span>
           </div>
         </div>
 
@@ -573,15 +579,22 @@ function setActiveView(viewName) {
   document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.view === viewName);
   });
-  document.getElementById("fixtures-view").classList.toggle("hidden", viewName !== "FIXTURES");
-  document.getElementById("predictions-view").classList.toggle("hidden", viewName !== "PREDICTIONS");
-  document.getElementById("qualified-view").classList.toggle("hidden", viewName !== "QUALIFIED");
+
+  const views = {
+    FIXTURES: document.getElementById("fixtures-view"),
+    PREDICTIONS: document.getElementById("predictions-view"),
+    QUALIFIED: document.getElementById("qualified-view"),
+  };
+
+  Object.entries(views).forEach(([key, el]) => {
+    if (el) el.classList.toggle("hidden", key !== viewName);
+  });
 
   if (viewName === "FIXTURES") {
     renderFixturesCalendar();
   } else if (viewName === "PREDICTIONS") {
     renderPredictions();
-  } else {
+  } else if (viewName === "QUALIFIED") {
     fetchQualifiedLeagues();
   }
 }
@@ -619,9 +632,9 @@ function renderLast8List(containerId, matches = []) {
   }
   el.innerHTML = matches.map(m => `
     <div class="last8-row">
-      <span class="last8-date">${m.date_short || ""}</span>
-      <span class="last8-opp" title="${m.opponent || ""}">${m.opponent || ""}</span>
-      <span class="last8-score ${m.won ? "win" : "loss"}">${m.score_str || ""}</span>
+      <span class="last8-date">${escapeAttr(m.date_short || "")}</span>
+      <span class="last8-opp" title="${escapeAttr(m.opponent || "")}">${escapeAttr(m.opponent || "")}</span>
+      <span class="last8-score ${m.won ? "win" : "loss"}">${escapeAttr(m.score_str || "")}</span>
     </div>
   `).join("");
 }
@@ -673,7 +686,7 @@ function renderUoSliders(uo) {
     return `
       <div class="uo-block" data-key="${r.key}" data-mean="${mean}" data-std="${std}">
         <div class="uo-head">
-          <span class="uo-title">${r.title}</span>
+          <span class="uo-title">${escapeAttr(r.title)}</span>
           <span class="uo-proj">Proj: ${mean.toFixed(2)}</span>
         </div>
         <div class="uo-controls">
@@ -827,9 +840,9 @@ document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
   btn.addEventListener("click", () => setActiveView(btn.dataset.view));
 });
 
-document.querySelectorAll("#predictions-view .tab-btn").forEach(btn => {
+document.querySelectorAll("#prediction-tier-tabs .tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll("#predictions-view .tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll("#prediction-tier-tabs .tab-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     currentTier = btn.dataset.tier;
     renderPredictions();
