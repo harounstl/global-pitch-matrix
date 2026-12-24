@@ -265,6 +265,53 @@ def api_live():
     ]
 
 
+@app.get("/api/fixtures")
+def api_fixtures(
+    date: str | None = Query(default=None),
+    q: str = Query(default=""),
+):
+    init_db()
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT g.game_id, g.league_id, g.league_name, g.country, g.game_date,
+               g.status_short, g.home_team_name, g.away_team_name,
+               p.h1_pick, p.h1_conf, p.ft_pick, p.ft_conf, p.matrix_index
+        FROM games g
+        LEFT JOIN predictions p ON p.game_id = g.game_id
+        WHERE g.status_short = 'NS'
+        ORDER BY g.game_date ASC
+        """
+    ).fetchall()
+    conn.close()
+
+    q_norm = (q or "").strip().lower()
+    items = []
+    for r in rows:
+        row = dict(r)
+        if _is_demo_game_id(row.get("game_id")):
+            continue
+        if is_restricted_fixture(
+            row.get("country"),
+            row.get("league_name"),
+            row.get("home_team_name"),
+            row.get("away_team_name"),
+            row.get("league_id"),
+        ):
+            continue
+        if date and not (row.get("game_date") or "").startswith(date):
+            continue
+        if q_norm and not (
+            q_norm in (row.get("home_team_name") or "").lower()
+            or q_norm in (row.get("away_team_name") or "").lower()
+            or q_norm in (row.get("league_name") or "").lower()
+            or q_norm in (row.get("country") or "").lower()
+        ):
+            continue
+        items.append(row)
+    return items
+
+
 @app.get("/api/predictions")
 def api_predictions(
     tier: str = Query(default="OVERALL"),
