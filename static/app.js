@@ -235,11 +235,19 @@ function captureSeenLive(games = []) {
   if (countEl) countEl.textContent = merged.length;
 }
 
+function updateSyncBadge(games = []) {
+  const badge = document.getElementById("last-sync");
+  if (!badge) return;
+  const stamp = games.find(g => g.last_synced_at || g.updated_at)?.last_synced_at;
+  badge.textContent = stamp ? `Cached • ${formatEatTime(stamp)}` : "Cached";
+}
+
 async function fetchLive() {
   try {
     const res = await fetch("/api/live");
     const games = await res.json();
     captureSeenLive(games);
+    updateSyncBadge(games);
     const grid = document.getElementById("live-grid");
     if (!grid) return;
     if (!games.length) {
@@ -809,26 +817,6 @@ document.getElementById("fixtures-calendar-list").addEventListener("click", e =>
   const card = e.target.closest(".pred-card[data-game-id]");
   if (card) {
     openMatchDetail(Number(card.dataset.gameId));
-  }
-});
-
-document.getElementById("sync-btn").addEventListener("click", async () => {
-  const btn = document.getElementById("sync-btn");
-  const badge = document.getElementById("last-sync");
-  btn.disabled = true;
-  badge.textContent = "Syncing...";
-  try {
-    const res = await fetch("/api/sync", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Sync failed");
-    const reqUsed = data.sync?.requests_used;
-    badge.textContent = reqUsed ? `Synced (${reqUsed} reqs)` : "Synced";
-    await Promise.all([fetchLive(), fetchPredictions(), fetchFixtures()]);
-  } catch (err) {
-    badge.textContent = "Sync error";
-    console.error(err);
-  } finally {
-    btn.disabled = false;
   }
 });
 
