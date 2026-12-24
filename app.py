@@ -9,6 +9,8 @@ from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import psycopg
+from psycopg.rows import dict_row
 
 from db import get_conn, init_db
 from engine import (
@@ -20,6 +22,7 @@ from engine import (
 )
 from fetcher import QuotaGuardError, get_quota_status, sync_all
 from filters import is_restricted_fixture
+from seed_qualified_leagues import refresh_qualified_leagues_from_db
 
 app = FastAPI(title="Global Pitch Matrix")
 
@@ -29,6 +32,7 @@ STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 AUTO_SYNC_ENABLED = os.getenv("AUTO_SYNC_ENABLED", "false").lower() in ("1", "true", "yes")
 AUTO_SYNC_ON_STARTUP = os.getenv("AUTO_SYNC_ON_STARTUP", "false").lower() in ("1", "true", "yes")
 API_SYNC_PAUSED = os.getenv("API_SYNC_PAUSED", "false").lower() in ("1", "true", "yes")
@@ -67,6 +71,58 @@ def _next_sync_utc(now_utc: datetime) -> datetime | None:
     return None
 
 
+def _refresh_qualified_leagues_safe() -> int | None:
+    if not DATABASE_URL:
+        return None
+    try:
+        with psycopg.connect(DATABASE_URL) as conn:
+            count = refresh_qualified_leagues_from_db(conn)
+            conn.commit()
+        return count
+    except Exception as exc:
+        print(f"[QUALIFIED-LEAGUES] Refresh skipped/failed: {exc}")
+        return None
+
+
+def _query_qualified_leagues(tier: str | None = None) -> list[dict]:
+    if not DATABASE_URL:
+        raise HTTPException(status_code=500, detail="DATABASE_URL is not configured")
+
+    allowed_tiers = {"BAND_1_2_TO_2_5", "HIGH_OVER_2_5"}
+    sql = """
+        SELECT
+            country,
+            league_name,
+            ft_matches,
+            avg_ft_goals,
+            avg_h1_goals,
+            over_25_rate,
+            h1_win_rate,
+            ft_win_rate,
+            matrix_tier,
+            updated_at
+        FROM public.qualified_leagues
+    """
+    params: list = []
+    if tier and tier.strip().upper() != "ALL":
+        tier_norm = tier.strip().upper()
+        if tier_norm not in allowed_tiers:
+            raise HTTPException(status_code=400, detail="Invalid tier")
+        sql += " WHERE matrix_tier = %s"
+        params.append(tier_norm)
+    sql += " ORDER BY avg_ft_goals DESC, ft_matches DESC, country ASC, league_name ASC"
+
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+    for r in rows:
+        if r.get("updated_at") is not None:
+            r["updated_at"] = r["updated_at"].isoformat()
+    return rows
+
+
 def _run_guarded_sync(source: str, wait_if_running: bool = False) -> dict:
     global _sync_running, _last_sync_error, _last_sync_summary, _last_sync_at_utc
     if API_SYNC_PAUSED:
@@ -90,6 +146,9 @@ def _run_guarded_sync(source: str, wait_if_running: bool = False) -> dict:
         _last_sync_error = None
     try:
         summary = sync_all()
+        ql_count = _refresh_qualified_leagues_safe()
+        if ql_count is not None and isinstance(summary, dict):
+            summary["qualified_leagues_refreshed"] = ql_count
         with _sync_state_lock:
             _last_sync_summary = summary
             _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
@@ -126,6 +185,9 @@ def _launch_background_sync(source: str) -> bool:
         global _sync_running, _last_sync_error, _last_sync_summary, _last_sync_at_utc
         try:
             summary = sync_all()
+            ql_count = _refresh_qualified_leagues_safe()
+            if ql_count is not None and isinstance(summary, dict):
+                summary["qualified_leagues_refreshed"] = ql_count
             with _sync_state_lock:
                 _last_sync_summary = summary
                 _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
@@ -407,6 +469,33 @@ def api_match_detail(game_id: int):
     if not detail:
         raise HTTPException(status_code=404, detail="Match not found")
     return detail
+
+
+@app.get("/api/qualified-leagues")
+def api_qualified_leagues(tier: str | None = Query(default=None)):
+    return _query_qualified_leagues(tier=tier)
+
+
+@app.get("/api/export-qualified-leagues")
+def api_export_qualified_leagues(tier: str | None = Query(default=None)):
+    rows = _query_qualified_leagues(tier=tier)
+    buf = io.StringIO()
+    fieldnames = [
+        "country", "league_name", "ft_matches", "avg_ft_goals", "avg_h1_goals",
+        "over_25_rate", "h1_win_rate", "ft_win_rate", "matrix_tier", "updated_at",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    buf.seek(0)
+    tier_norm = (tier or "").strip().lower()
+    filename = "qualified_leagues.csv" if not tier_norm or tier_norm == "all" else f"qualified_leagues_{tier_norm}.csv"
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/sync")
