@@ -533,7 +533,8 @@ input[type="date"] {
     flex-wrap: nowrap;
     overflow-x: auto;
     max-height: none;
-    padding: 8px;
+    padding: 8px 10px;
+    scroll-padding-left: 10px;
   }
 
   .country-btn {
