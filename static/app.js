@@ -73,6 +73,18 @@ function initials(name = "") {
     .join("") || "FC";
 }
 
+function normalizeKey(val, fallback) {
+  const s = (val || "").trim();
+  return s || fallback;
+}
+
+function escapeAttr(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;");
+}
+
 function loadNotifs() {
   try {
     const raw = JSON.parse(localStorage.getItem(NOTIF_KEY) || "[]");
@@ -303,17 +315,6 @@ function getFilteredFixturesBase() {
   return items;
 }
 
-function selectFixtureCountry(country) {
-  selectedFixtureCountry = country;
-  selectedFixtureLeague = "ALL";
-  renderFixturesCalendar();
-}
-
-function selectFixtureLeague(league) {
-  selectedFixtureLeague = league;
-  renderFixturesCalendar();
-}
-
 function renderFixturesCalendar() {
   const el = document.getElementById("fixtures-calendar-list");
   if (!el) return;
@@ -326,7 +327,7 @@ function renderFixturesCalendar() {
 
   const countryCounts = new Map();
   for (const f of baseItems) {
-    const c = (f.country || "International").trim() || "International";
+    const c = normalizeKey(f.country, "International");
     countryCounts.set(c, (countryCounts.get(c) || 0) + 1);
   }
   const sortedCountries = Array.from(countryCounts.entries())
@@ -339,11 +340,11 @@ function renderFixturesCalendar() {
 
   const countryItems = selectedFixtureCountry === "ALL"
     ? baseItems
-    : baseItems.filter(f => ((f.country || "International").trim() || "International") === selectedFixtureCountry);
+    : baseItems.filter(f => normalizeKey(f.country, "International") === selectedFixtureCountry);
 
   const leagueCounts = new Map();
   for (const f of countryItems) {
-    const l = (f.league_name || "League").trim() || "League";
+    const l = normalizeKey(f.league_name, "League");
     leagueCounts.set(l, (leagueCounts.get(l) || 0) + 1);
   }
   const sortedLeagues = Array.from(leagueCounts.entries())
@@ -355,7 +356,7 @@ function renderFixturesCalendar() {
 
   const visibleMatches = selectedFixtureLeague === "ALL"
     ? countryItems
-    : countryItems.filter(f => ((f.league_name || "League").trim() || "League") === selectedFixtureLeague);
+    : countryItems.filter(f => normalizeKey(f.league_name, "League") === selectedFixtureLeague);
 
   const dayGroups = new Map();
   for (const g of visibleMatches) {
@@ -366,21 +367,13 @@ function renderFixturesCalendar() {
 
   const railHtml = `
     <aside class="analytics-card country-rail" aria-label="Countries">
-      <button
-        type="button"
-        class="country-btn ${selectedFixtureCountry === "ALL" ? "active" : ""}"
-        onclick="selectFixtureCountry('ALL')"
-      >
-        <span>All Countries</span>
+      <button type="button" class="country-btn ${selectedFixtureCountry === "ALL" ? "active" : ""}" data-country="ALL">
+        <span>All</span>
         <small>${baseItems.length}</small>
       </button>
       ${sortedCountries.map(([country, count]) => `
-        <button
-          type="button"
-          class="country-btn ${selectedFixtureCountry === country ? "active" : ""}"
-          onclick="selectFixtureCountry(${JSON.stringify(country)})"
-        >
-          <span>${country}</span>
+        <button type="button" class="country-btn ${selectedFixtureCountry === country ? "active" : ""}" data-country="${escapeAttr(country)}">
+          <span>${escapeAttr(country)}</span>
           <small>${count}</small>
         </button>
       `).join("")}
@@ -389,21 +382,13 @@ function renderFixturesCalendar() {
 
   const leaguesHtml = `
     <div class="league-chips" aria-label="Leagues">
-      <button
-        type="button"
-        class="league-chip ${selectedFixtureLeague === "ALL" ? "active" : ""}"
-        onclick="selectFixtureLeague('ALL')"
-      >
+      <button type="button" class="league-chip ${selectedFixtureLeague === "ALL" ? "active" : ""}" data-league="ALL">
         <span>All Leagues</span>
         <small>${countryItems.length}</small>
       </button>
       ${sortedLeagues.map(([league, count]) => `
-        <button
-          type="button"
-          class="league-chip ${selectedFixtureLeague === league ? "active" : ""}"
-          onclick="selectFixtureLeague(${JSON.stringify(league)})"
-        >
-          <span>${league}</span>
+        <button type="button" class="league-chip ${selectedFixtureLeague === league ? "active" : ""}" data-league="${escapeAttr(league)}">
+          <span>${escapeAttr(league)}</span>
           <small>${count}</small>
         </button>
       `).join("")}
@@ -417,16 +402,15 @@ function renderFixturesCalendar() {
         <span class="q-line">${games.length} NS</span>
       </div>
       ${games.map(g => `
-        <div class="pred-card" onclick="openMatchDetail(${g.game_id})">
-          <div class="pred-league">${g.country || ""} &bull; ${g.league_name || ""}</div>
+        <div class="pred-card" data-game-id="${g.game_id}">
+          <div class="pred-league">${escapeAttr(g.country || "")} &bull; ${escapeAttr(g.league_name || "")}</div>
           <div class="pred-time">${formatEatTime(g.game_date)}</div>
           <div class="pred-teams">
-            <div class="pred-team-name">${g.home_team_name}</div>
-            <div class="pred-team-name">${g.away_team_name}</div>
+            <div class="pred-team-name">${escapeAttr(g.home_team_name)}</div>
+            <div class="pred-team-name">${escapeAttr(g.away_team_name)}</div>
           </div>
           <div class="conf-box">
             <div class="conf-main">NS</div>
-            <div class="conf-sub">${g.ft_pick ? `${g.ft_pick} (${g.ft_conf ?? "-"}%)` : "Scheduled"}</div>
           </div>
         </div>
       `).join("")}
@@ -804,6 +788,26 @@ document.getElementById("fixture-clear-date-btn").addEventListener("click", () =
   selectedFixtureLeague = "ALL";
   document.getElementById("fixture-date-input").value = "";
   renderFixturesCalendar();
+});
+
+document.getElementById("fixtures-calendar-list").addEventListener("click", e => {
+  const countryBtn = e.target.closest(".country-btn");
+  if (countryBtn) {
+    selectedFixtureCountry = countryBtn.dataset.country || "ALL";
+    selectedFixtureLeague = "ALL";
+    renderFixturesCalendar();
+    return;
+  }
+  const leagueBtn = e.target.closest(".league-chip");
+  if (leagueBtn) {
+    selectedFixtureLeague = leagueBtn.dataset.league || "ALL";
+    renderFixturesCalendar();
+    return;
+  }
+  const card = e.target.closest(".pred-card[data-game-id]");
+  if (card) {
+    openMatchDetail(Number(card.dataset.gameId));
+  }
 });
 
 document.getElementById("sync-btn").addEventListener("click", async () => {
