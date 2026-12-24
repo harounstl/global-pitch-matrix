@@ -44,20 +44,12 @@
     </section>
 
     <section class="controls-bar">
-      <div class="tier-tabs">
-        <button type="button" class="tab-btn active" data-tier="TOP_5">Top 5 Best</button>
-        <button type="button" class="tab-btn" data-tier="TOP_10">Top 10 Best</button>
-        <button type="button" class="tab-btn" data-tier="OVERALL">Overall Slate</button>
+      <div class="tier-tabs" id="primary-tabs">
+        <button type="button" class="tab-btn active" data-view="PREDICTIONS">Predictions</button>
+        <button type="button" class="tab-btn" data-view="FIXTURES">Fixtures</button>
       </div>
 
       <div class="filter-sort">
-        <label for="sort-select" style="font-size:0.8rem;color:var(--muted);">Sort:</label>
-        <select id="sort-select">
-          <option value="overall">Overall %</option>
-          <option value="h1">1H Over %</option>
-          <option value="ft">FT Over %</option>
-        </select>
-
         <input
           type="text"
           id="search-input"
@@ -67,7 +59,39 @@
       </div>
     </section>
 
-    <section id="predictions-list" class="predictions-list"></section>
+    <section id="predictions-view">
+      <section class="controls-bar">
+        <div class="tier-tabs">
+          <button type="button" class="tab-btn active" data-tier="TOP_5">Top 5 Best</button>
+          <button type="button" class="tab-btn" data-tier="TOP_10">Top 10 Best</button>
+          <button type="button" class="tab-btn" data-tier="OVERALL">Overall Slate</button>
+        </div>
+
+        <div class="filter-sort">
+          <label for="sort-select" style="font-size:0.8rem;color:var(--muted);">Sort:</label>
+          <select id="sort-select">
+            <option value="overall">Overall %</option>
+            <option value="h1">1H Over %</option>
+            <option value="ft">FT Over %</option>
+          </select>
+        </div>
+      </section>
+
+      <section id="predictions-list" class="predictions-list"></section>
+    </section>
+
+    <section id="fixtures-view" class="hidden">
+      <section class="controls-bar">
+        <div class="filter-sort">
+          <label for="fixture-date-input" style="font-size:0.8rem;color:var(--muted);">Date:</label>
+          <input type="date" id="fixture-date-input" />
+          <button type="button" id="fixture-clear-date-btn" class="follow-btn">All dates</button>
+        </div>
+        <span class="q-line">Scheduled (NS) fixtures only &bull; EAT</span>
+      </section>
+
+      <section id="fixtures-calendar-list" class="predictions-list"></section>
+    </section>
   </main>
 
   <div id="detail-backdrop" class="drawer-backdrop hidden">
