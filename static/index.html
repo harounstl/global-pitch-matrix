@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Shao Pitch Matrix — Over 0.5 HT, 1/2 &amp; Over 2.5 FT</title>
+  <title>Global Pitch Matrix — Over 0.5 HT, 1/2 &amp; Over 2.5 FT</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="brand">
       <span class="dot"></span>
       <div>
-        <h1>Shao Pitch Matrix</h1>
+        <h1>Global Pitch Matrix</h1>
         <p class="subtitle">Over 0.5 HT &bull; Direct Win (1/2) &bull; Over 2.5 FT &bull; Men's Only (excl. Japan &amp; Australia)</p>
       </div>
     </div>
@@ -22,6 +22,7 @@
         24h Log (<span id="notif-count">0</span>)
       </button>
       <a href="/api/export-ledger" class="btn-secondary" style="text-decoration:none;" download>CSV Ledger</a>
+      <a id="export-qualified-link" href="/api/export-qualified-leagues" class="btn-secondary" style="text-decoration:none;" download>Qualified CSV</a>
     </div>
   </header>
 
@@ -38,6 +39,7 @@
       <div class="tier-tabs" id="primary-tabs">
         <button type="button" class="tab-btn active" data-view="FIXTURES">Fixtures</button>
         <button type="button" class="tab-btn" data-view="PREDICTIONS">Predictions</button>
+        <button type="button" class="tab-btn" data-view="QUALIFIED">Qualified Leagues</button>
       </div>
 
       <div class="filter-sort">
@@ -90,6 +92,19 @@
       </section>
 
       <section id="predictions-list" class="predictions-list"></section>
+    </section>
+
+    <section id="qualified-view" class="hidden">
+      <section class="controls-bar">
+        <div class="tier-tabs" id="qualified-tier-tabs">
+          <button type="button" class="tab-btn active" data-qtier="ALL">All Qualified</button>
+          <button type="button" class="tab-btn" data-qtier="BAND_1_2_TO_2_5">1.2–2.5 Band</button>
+          <button type="button" class="tab-btn" data-qtier="HIGH_OVER_2_5">&gt;2.5 High</button>
+        </div>
+        <span class="q-line">Read-only from Supabase public.qualified_leagues</span>
+      </section>
+
+      <section id="qualified-list" class="predictions-list"></section>
     </section>
   </main>
 
