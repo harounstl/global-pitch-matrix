@@ -3,6 +3,7 @@ const TTL_24H_MS = 24 * 60 * 60 * 1000;
 
 let activeView = "FIXTURES";
 let currentTier = "TOP_5";
+let qualifiedTier = "ALL";
 let currentSort = "overall";
 let searchQuery = "";
 let fixtureDateFilter = "";
@@ -10,6 +11,7 @@ let selectedFixtureCountry = "ALL";
 let selectedFixtureLeague = "ALL";
 let cachedPredictions = [];
 let cachedFixtures = [];
+let cachedQualified = [];
 let activeDrawerGameId = null;
 let activeDrawerSnapshot = null;
 const followedMatches = new Set();
@@ -242,6 +244,14 @@ function updateSyncBadge(games = []) {
   badge.textContent = stamp ? `Cached • ${formatEatTime(stamp)}` : "Cached";
 }
 
+function syncQualifiedCsvHref() {
+  const link = document.getElementById("export-qualified-link");
+  if (!link) return;
+  link.href = qualifiedTier === "ALL"
+    ? "/api/export-qualified-leagues"
+    : `/api/export-qualified-leagues?tier=${encodeURIComponent(qualifiedTier)}`;
+}
+
 async function fetchLive() {
   try {
     const res = await fetch("/api/live");
@@ -303,6 +313,18 @@ async function fetchFixtures() {
     renderFixturesCalendar();
   } catch (err) {
     console.error("Fixtures fetch error:", err);
+  }
+}
+
+async function fetchQualifiedLeagues() {
+  try {
+    syncQualifiedCsvHref();
+    const qs = qualifiedTier === "ALL" ? "" : `?tier=${encodeURIComponent(qualifiedTier)}`;
+    const res = await fetch(`/api/qualified-leagues${qs}`);
+    cachedQualified = await res.json();
+    renderQualifiedLeagues();
+  } catch (err) {
+    console.error("Qualified leagues fetch error:", err);
   }
 }
 
@@ -508,18 +530,59 @@ function renderPredictions() {
   }).join("");
 }
 
+function renderQualifiedLeagues() {
+  const el = document.getElementById("qualified-list");
+  if (!el) return;
+
+  let items = [...cachedQualified];
+  if (searchQuery.trim()) {
+    const q = searchQuery.trim().toLowerCase();
+    items = items.filter(
+      r =>
+        (r.league_name || "").toLowerCase().includes(q) ||
+        (r.country || "").toLowerCase().includes(q)
+    );
+  }
+
+  if (!items.length) {
+    el.innerHTML = `<div class="pred-card"><p class="q-line">No qualified leagues match this filter.</p></div>`;
+    return;
+  }
+
+  el.innerHTML = items.map(r => {
+    const avgFt = Number(r.avg_ft_goals ?? 0).toFixed(2);
+    const avgH1 = r.avg_h1_goals != null ? Number(r.avg_h1_goals).toFixed(2) : "-";
+    return `
+      <div class="pred-card">
+        <div class="pred-league">${escapeAttr(r.country || "")} &bull; ${escapeAttr(r.league_name || "")}</div>
+        <div class="pred-time">${escapeAttr(r.matrix_tier || "")}</div>
+        <div class="pred-teams">
+          <div class="pred-team-name">Avg FT: ${avgFt} (${r.ft_matches} FT) &bull; Avg 1H: ${avgH1}</div>
+          <div class="q-line">O2.5: ${r.over_25_rate}% &bull; 1H W: ${r.h1_win_rate}% &bull; FT W: ${r.ft_win_rate}%</div>
+        </div>
+        <div class="conf-box">
+          <div class="conf-main">${avgFt}</div>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
 function setActiveView(viewName) {
   activeView = viewName;
   document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.view === viewName);
   });
-  const isFixtures = viewName === "FIXTURES";
-  document.getElementById("fixtures-view").classList.toggle("hidden", !isFixtures);
-  document.getElementById("predictions-view").classList.toggle("hidden", isFixtures);
-  if (isFixtures) {
+  document.getElementById("fixtures-view").classList.toggle("hidden", viewName !== "FIXTURES");
+  document.getElementById("predictions-view").classList.toggle("hidden", viewName !== "PREDICTIONS");
+  document.getElementById("qualified-view").classList.toggle("hidden", viewName !== "QUALIFIED");
+
+  if (viewName === "FIXTURES") {
     renderFixturesCalendar();
-  } else {
+  } else if (viewName === "PREDICTIONS") {
     renderPredictions();
+  } else {
+    fetchQualifiedLeagues();
   }
 }
 
@@ -773,6 +836,15 @@ document.querySelectorAll("#predictions-view .tab-btn").forEach(btn => {
   });
 });
 
+document.querySelectorAll("#qualified-tier-tabs .tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#qualified-tier-tabs .tab-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    qualifiedTier = btn.dataset.qtier;
+    fetchQualifiedLeagues();
+  });
+});
+
 document.getElementById("sort-select").addEventListener("change", e => {
   currentSort = e.target.value;
   renderPredictions();
@@ -782,8 +854,10 @@ document.getElementById("search-input").addEventListener("input", e => {
   searchQuery = e.target.value;
   if (activeView === "FIXTURES") {
     renderFixturesCalendar();
-  } else {
+  } else if (activeView === "PREDICTIONS") {
     renderPredictions();
+  } else {
+    renderQualifiedLeagues();
   }
 });
 
@@ -840,6 +914,7 @@ document.getElementById("drawer-follow-btn").addEventListener("click", () => {
 document.getElementById("drawer-log24-btn").addEventListener("click", logActiveDrawerTo24h);
 
 renderNotifs();
+syncQualifiedCsvHref();
 setActiveView("FIXTURES");
 fetchLive();
 fetchPredictions();
