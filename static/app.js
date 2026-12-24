@@ -1,10 +1,13 @@
 const NOTIF_KEY = "gpm_temp_log_24h";
 const TTL_24H_MS = 24 * 60 * 60 * 1000;
 
+let activeView = "PREDICTIONS";
 let currentTier = "TOP_5";
 let currentSort = "overall";
 let searchQuery = "";
+let fixtureDateFilter = "";
 let cachedPredictions = [];
+let cachedFixtures = [];
 let activeDrawerGameId = null;
 let activeDrawerSnapshot = null;
 const followedMatches = new Set();
@@ -37,6 +40,15 @@ function formatEatDateTime(isoStr) {
   const hh = String(eatDate.getHours()).padStart(2, "0");
   const min = String(eatDate.getMinutes()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd} | ${hh}:${min} EAT`;
+}
+
+function formatEatDayKey(isoStr) {
+  if (!isoStr) return "TBD";
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return isoStr.slice(0, 10) || "TBD";
+  const utcMs = d.getTime() + d.getTimezoneOffset() * 60000;
+  const eatDate = new Date(utcMs + EAT_OFFSET_HOURS * 3600000);
+  return `${eatDate.getFullYear()}-${String(eatDate.getMonth() + 1).padStart(2, "0")}-${String(eatDate.getDate()).padStart(2, "0")}`;
 }
 
 function formatIndex(val) {
@@ -258,6 +270,74 @@ async function fetchPredictions(tier = currentTier, sort = currentSort) {
   }
 }
 
+async function fetchFixtures() {
+  try {
+    const params = new URLSearchParams();
+    if (fixtureDateFilter) params.set("date", fixtureDateFilter);
+    if (searchQuery.trim()) params.set("q", searchQuery.trim());
+    const res = await fetch(`/api/fixtures?${params.toString()}`);
+    cachedFixtures = await res.json();
+    renderFixturesCalendar();
+  } catch (err) {
+    console.error("Fixtures fetch error:", err);
+  }
+}
+
+function renderFixturesCalendar() {
+  const el = document.getElementById("fixtures-calendar-list");
+  if (!el) return;
+
+  let items = [...cachedFixtures];
+  if (fixtureDateFilter) {
+    items = items.filter(f => formatEatDayKey(f.game_date) === fixtureDateFilter);
+  }
+  if (searchQuery.trim()) {
+    const q = searchQuery.trim().toLowerCase();
+    items = items.filter(
+      f =>
+        (f.home_team_name || "").toLowerCase().includes(q) ||
+        (f.away_team_name || "").toLowerCase().includes(q) ||
+        (f.league_name || "").toLowerCase().includes(q) ||
+        (f.country || "").toLowerCase().includes(q)
+    );
+  }
+
+  if (!items.length) {
+    el.innerHTML = `<div class="pred-card"><p class="q-line">No scheduled (NS) fixtures found for this filter.</p></div>`;
+    return;
+  }
+
+  const groups = new Map();
+  for (const f of items) {
+    const day = formatEatDayKey(f.game_date);
+    if (!groups.has(day)) groups.set(day, []);
+    groups.get(day).push(f);
+  }
+
+  el.innerHTML = Array.from(groups.entries()).map(([day, games]) => `
+    <div class="analytics-card" style="margin-bottom: 14px;">
+      <div class="section-head">
+        <h3>${day} (EAT)</h3>
+        <span class="q-line">${games.length} NS</span>
+      </div>
+      ${games.map(g => `
+        <div class="pred-card" onclick="openMatchDetail(${g.game_id})">
+          <div class="pred-league">${g.country || ""} &bull; ${g.league_name || ""}</div>
+          <div class="pred-time">${formatEatTime(g.game_date)}</div>
+          <div class="pred-teams">
+            <div class="pred-team-name">${g.home_team_name}</div>
+            <div class="pred-team-name">${g.away_team_name}</div>
+          </div>
+          <div class="conf-box">
+            <div class="conf-main">NS</div>
+            <div class="conf-sub">${g.ft_pick ? `${g.ft_pick} (${g.ft_conf ?? "-"}%)` : "Scheduled"}</div>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `).join("");
+}
+
 function renderPredictions() {
   const list = document.getElementById("predictions-list");
   let items = [...cachedPredictions];
@@ -327,6 +407,20 @@ function renderPredictions() {
       </div>
     `;
   }).join("");
+}
+
+function setActiveView(viewName) {
+  activeView = viewName;
+  document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.view === viewName);
+  });
+  document.getElementById("predictions-view").classList.toggle("hidden", viewName !== "PREDICTIONS");
+  document.getElementById("fixtures-view").classList.toggle("hidden", viewName !== "FIXTURES");
+  if (viewName === "FIXTURES") {
+    renderFixturesCalendar();
+  } else {
+    renderPredictions();
+  }
 }
 
 function toggleFollow(gameId, btnEl) {
@@ -566,9 +660,13 @@ function closeMatchDetail() {
   document.getElementById("detail-backdrop").classList.add("hidden");
 }
 
-document.querySelectorAll(".tab-btn").forEach(btn => {
+document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => setActiveView(btn.dataset.view));
+});
+
+document.querySelectorAll("#predictions-view .tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll("#predictions-view .tab-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     currentTier = btn.dataset.tier;
     renderPredictions();
@@ -582,7 +680,22 @@ document.getElementById("sort-select").addEventListener("change", e => {
 
 document.getElementById("search-input").addEventListener("input", e => {
   searchQuery = e.target.value;
-  renderPredictions();
+  if (activeView === "FIXTURES") {
+    renderFixturesCalendar();
+  } else {
+    renderPredictions();
+  }
+});
+
+document.getElementById("fixture-date-input").addEventListener("change", e => {
+  fixtureDateFilter = e.target.value || "";
+  fetchFixtures();
+});
+
+document.getElementById("fixture-clear-date-btn").addEventListener("click", () => {
+  fixtureDateFilter = "";
+  document.getElementById("fixture-date-input").value = "";
+  fetchFixtures();
 });
 
 document.getElementById("sync-btn").addEventListener("click", async () => {
@@ -596,7 +709,7 @@ document.getElementById("sync-btn").addEventListener("click", async () => {
     if (!res.ok) throw new Error(data.detail || "Sync failed");
     const reqUsed = data.sync?.requests_used;
     badge.textContent = reqUsed ? `Synced (${reqUsed} reqs)` : "Synced";
-    await Promise.all([fetchLive(), fetchPredictions()]);
+    await Promise.all([fetchLive(), fetchPredictions(), fetchFixtures()]);
   } catch (err) {
     badge.textContent = "Sync error";
     console.error(err);
@@ -627,5 +740,7 @@ document.getElementById("drawer-log24-btn").addEventListener("click", logActiveD
 renderNotifs();
 fetchLive();
 fetchPredictions();
+fetchFixtures();
 setInterval(fetchLive, 60000);
 setInterval(fetchPredictions, 120000);
+setInterval(fetchFixtures, 180000);
