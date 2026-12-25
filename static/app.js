@@ -14,6 +14,7 @@ let cachedFixtures = [];
 let cachedQualified = [];
 let activeDrawerGameId = null;
 let activeDrawerSnapshot = null;
+let syncPollTimer = null;
 const followedMatches = new Set();
 
 const EAT_OFFSET_HOURS = 3;
@@ -85,6 +86,96 @@ function escapeAttr(s) {
     .replace(/&/g, "&amp;")
     .replace(/"/g, "&quot;")
     .replace(/</g, "&lt;");
+}
+
+function setSyncButtonState(running, label) {
+  const btn = document.getElementById("sync-btn");
+  if (!btn) return;
+  btn.disabled = Boolean(running);
+  btn.textContent = label || (running ? "Syncing..." : "Sync");
+}
+
+async function pollSyncUntilDone() {
+  clearInterval(syncPollTimer);
+  syncPollTimer = setInterval(async () => {
+    try {
+      const res = await fetch("/api/quota");
+      if (!res.ok) return;
+      const q = await res.json();
+      const badge = document.getElementById("last-sync");
+      if (q.sync_running) {
+        setSyncButtonState(true, "Syncing...");
+        if (badge) badge.textContent = "Syncing...";
+        return;
+      }
+
+      clearInterval(syncPollTimer);
+      syncPollTimer = null;
+      setSyncButtonState(false, "Sync");
+
+      if (q.last_sync_error) {
+        if (badge) badge.textContent = "Sync Error";
+        alert(`Sync finished with error: ${q.last_sync_error}`);
+      } else if (badge && q.last_sync_at_utc) {
+        badge.textContent = `Synced • ${formatEatTime(q.last_sync_at_utc)}`;
+      }
+
+      await Promise.all([
+        fetchLive(),
+        fetchPredictions(),
+        fetchFixtures(),
+        fetchQualifiedLeagues(),
+      ]);
+    } catch (err) {
+      console.error("Sync poll error:", err);
+    }
+  }, 3000);
+}
+
+async function triggerManualSync() {
+  setSyncButtonState(true, "Syncing...");
+  try {
+    const res = await fetch("/api/sync", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 503) {
+      setSyncButtonState(false, "Paused");
+      alert(data?.detail?.message || "API sync is paused on the server.");
+      return;
+    }
+    if (res.status === 401) {
+      setSyncButtonState(false, "Sync");
+      alert("SYNC_TOKEN is enabled on the server. Clear it on Render or pass X-Sync-Token.");
+      return;
+    }
+    if (!res.ok && res.status !== 202) {
+      throw new Error(data?.detail || `HTTP ${res.status}`);
+    }
+    pollSyncUntilDone();
+  } catch (err) {
+    console.error("Manual sync error:", err);
+    setSyncButtonState(false, "Sync");
+    alert(`Sync failed: ${err.message}`);
+  }
+}
+
+async function checkInitialSyncStatus() {
+  try {
+    const res = await fetch("/api/quota");
+    if (!res.ok) return;
+    const q = await res.json();
+    const badge = document.getElementById("last-sync");
+    if (q.sync_running) {
+      setSyncButtonState(true, "Syncing...");
+      pollSyncUntilDone();
+    } else if (q.api_sync_paused) {
+      setSyncButtonState(false, "Paused");
+      if (badge) badge.textContent = "Paused";
+    } else if (q.last_sync_at_utc && badge) {
+      badge.textContent = `Synced • ${formatEatTime(q.last_sync_at_utc)}`;
+    }
+  } catch (err) {
+    console.error("Quota status check error:", err);
+  }
 }
 
 function loadNotifs() {
@@ -239,9 +330,9 @@ function captureSeenLive(games = []) {
 
 function updateSyncBadge(games = []) {
   const badge = document.getElementById("last-sync");
-  if (!badge) return;
+  if (!badge || syncPollTimer) return;
   const stamp = games.find(g => g.last_synced_at || g.updated_at)?.last_synced_at;
-  badge.textContent = stamp ? `Cached • ${formatEatTime(stamp)}` : "Cached";
+  if (stamp) badge.textContent = `Cached • ${formatEatTime(stamp)}`;
 }
 
 function syncQualifiedCsvHref() {
@@ -836,6 +927,8 @@ function closeMatchDetail() {
   document.getElementById("detail-backdrop").classList.add("hidden");
 }
 
+document.getElementById("sync-btn")?.addEventListener("click", triggerManualSync);
+
 document.querySelectorAll("#primary-tabs .tab-btn").forEach(btn => {
   btn.addEventListener("click", () => setActiveView(btn.dataset.view));
 });
@@ -929,6 +1022,7 @@ document.getElementById("drawer-log24-btn").addEventListener("click", logActiveD
 renderNotifs();
 syncQualifiedCsvHref();
 setActiveView("FIXTURES");
+checkInitialSyncStatus();
 fetchLive();
 fetchPredictions();
 fetchFixtures();
