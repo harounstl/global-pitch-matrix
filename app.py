@@ -43,6 +43,27 @@ SYNC_HOURS_UTC = [
 ]
 SYNC_TOKEN = os.getenv("SYNC_TOKEN", "").strip()
 
+RESTRICTED_COUNTRIES = {
+    # Prior exclusions
+    "japan", "australia",
+    # All African nations
+    "algeria", "angola", "benin", "botswana", "burkina faso", "burundi",
+    "cabo verde", "cape verde", "cameroon", "central african republic", "chad",
+    "comoros", "congo", "congo-dr", "dr congo", "democratic republic of the congo",
+    "ivory coast", "cote d'ivoire", "côte d'ivoire", "djibouti", "egypt",
+    "equatorial guinea", "eritrea", "eswatini", "swaziland", "ethiopia",
+    "gabon", "gambia", "ghana", "guinea", "guinea-bissau", "kenya", "lesotho",
+    "liberia", "libya", "madagascar", "malawi", "mali", "mauritania",
+    "mauritius", "morocco", "mozambique", "namibia", "niger", "nigeria",
+    "rwanda", "sao tome and principe", "são tomé and príncipe", "senegal",
+    "seychelles", "sierra leone", "somalia", "south africa", "south sudan",
+    "sudan", "tanzania", "togo", "tunisia", "uganda", "zambia", "zimbabwe",
+    # Additional restricted regions
+    "wales", "cambodia", "hong kong", "hong-kong", "bangladesh",
+    "thailand", "vietnam", "bahrain", "jordan", "israel", "oman",
+    "syria", "jamaica", "iraq", "india", "iran", "azerbaijan", "azibeijan",
+}
+
 _scheduler_started = False
 _scheduler_lock = threading.Lock()
 _last_scheduled_slot: str | None = None
@@ -56,6 +77,21 @@ _last_sync_at_utc: str | None = None
 
 def _is_blocked_remark(remark: str | None) -> bool:
     return (remark or "").strip().upper().startswith("BLOCKED[")
+
+
+def _is_restricted_safe(
+    country: str | None,
+    league_name: str | None,
+    home_team: str | None,
+    away_team: str | None,
+    league_id: int | None,
+) -> bool:
+    country_norm = (country or "").strip().lower()
+    if country_norm in RESTRICTED_COUNTRIES:
+        return True
+    return bool(
+        is_restricted_fixture(country, league_name, home_team, away_team, league_id)
+    )
 
 
 def _next_sync_utc(now_utc: datetime) -> datetime | None:
@@ -321,7 +357,7 @@ def api_live():
     return [
         dict(r) for r in rows
         if not _is_demo_game_id(r["game_id"])
-        and not is_restricted_fixture(
+        and not _is_restricted_safe(
             r["country"], r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"]
         )
     ]
@@ -353,7 +389,7 @@ def api_fixtures(
         row = dict(r)
         if _is_demo_game_id(row.get("game_id")):
             continue
-        if is_restricted_fixture(
+        if _is_restricted_safe(
             row.get("country"),
             row.get("league_name"),
             row.get("home_team_name"),
@@ -394,7 +430,7 @@ def api_predictions(
         item = dict(r)
         if _is_demo_game_id(item.get("game_id")):
             continue
-        if is_restricted_fixture(
+        if _is_restricted_safe(
             item.get("country"), item.get("league_name"), item.get("home_team"), item.get("away_team"), item.get("league_id")
         ):
             continue
@@ -545,7 +581,7 @@ def api_ledger(
         row = dict(r)
         if _is_demo_game_id(row.get("game_id")):
             continue
-        if is_restricted_fixture(
+        if _is_restricted_safe(
             row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team"), row.get("league_id")
         ):
             continue
@@ -568,7 +604,7 @@ def export_ledger(include_blocked: bool = Query(default=False)):
             row = dict(r)
             if _is_demo_game_id(row.get("game_id")):
                 continue
-            if is_restricted_fixture(
+            if _is_restricted_safe(
                 row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team"), row.get("league_id")
             ):
                 continue
@@ -653,7 +689,7 @@ def _query_archive_snapshots(
         row = dict(r)
         if _is_demo_game_id(row.get("game_id")):
             continue
-        if is_restricted_fixture(
+        if _is_restricted_safe(
             row.get("country"), row.get("league_name"), row.get("home_team"), row.get("away_team"), row.get("league_id")
         ):
             continue
