@@ -116,7 +116,7 @@ def _refresh_qualified_leagues_safe() -> int | None:
             conn.commit()
         return count
     except Exception as exc:
-        print(f"[QUALIFIED-LEAGUES] Refresh skipped/failed: {exc}")
+        print(f"[QUALIFIED-LEAGUES] Refresh skipped/failed: {exc}", flush=True)
         return None
 
 
@@ -232,12 +232,12 @@ def _launch_background_sync(source: str) -> bool:
             with _sync_state_lock:
                 _last_sync_error = f"Quota guard: {exc}"
                 _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
-            print(f"[SYNC-{source.upper()}] Quota guard: {exc}")
+            print(f"[SYNC-{source.upper()}] Quota guard: {exc}", flush=True)
         except Exception as exc:
             with _sync_state_lock:
                 _last_sync_error = str(exc)
                 _last_sync_at_utc = datetime.now(timezone.utc).isoformat()
-            print(f"[SYNC-{source.upper()}] Error: {exc}")
+            print(f"[SYNC-{source.upper()}] Error: {exc}", flush=True)
         finally:
             with _sync_state_lock:
                 _sync_running = False
@@ -260,14 +260,14 @@ def _scheduler_loop() -> None:
                 _last_scheduled_slot = slot_key
                 quota = get_quota_status()
                 if quota.get("blocked"):
-                    print(f"[AUTO-SYNC] Skipped slot {slot_key}: quota at {quota.get('pct_used')}%")
+                    print(f"[AUTO-SYNC] Skipped slot {slot_key}: quota at {quota.get('pct_used')}%", flush=True)
                 else:
                     started = _launch_background_sync("scheduler")
-                    print(f"[AUTO-SYNC] Slot {slot_key} started={started}")
+                    print(f"[AUTO-SYNC] Slot {slot_key} started={started}", flush=True)
         except HTTPException as exc:
-            print(f"[AUTO-SYNC] Guarded skip: {exc.detail}")
+            print(f"[AUTO-SYNC] Guarded skip: {exc.detail}", flush=True)
         except Exception as exc:
-            print(f"[AUTO-SYNC] Error: {exc}")
+            print(f"[AUTO-SYNC] Error: {exc}", flush=True)
         time.sleep(60)
 
 
@@ -283,32 +283,38 @@ def _ensure_scheduler_started() -> None:
         _scheduler_started = True
 
 
+def _post_boot_init() -> None:
+    try:
+        print("[BOOT] Running init_db()...", flush=True)
+        init_db()
+        conn = get_conn()
+        count = conn.execute("SELECT COUNT(*) AS cnt FROM games").fetchone()["cnt"]
+        conn.close()
+        print(f"[BOOT] DB ready. games count={count}", flush=True)
+
+        if API_SYNC_PAUSED:
+            if count > 0:
+                print("[BOOT] API_SYNC_PAUSED=true, computing predictions from cached games...", flush=True)
+                compute_predictions()
+                print("[BOOT] Predictions computed.", flush=True)
+            else:
+                print("[BOOT] API_SYNC_PAUSED=true and games table is empty.", flush=True)
+        elif count == 0:
+            _launch_background_sync("startup_empty")
+        elif AUTO_SYNC_ON_STARTUP:
+            _launch_background_sync("startup")
+        else:
+            compute_predictions()
+
+        _ensure_scheduler_started()
+    except Exception as exc:
+        print(f"[BOOT] Background init failed: {exc}", flush=True)
+
+
 @app.on_event("startup")
 def on_startup():
-    init_db()
-    conn = get_conn()
-    count = conn.execute("SELECT COUNT(*) AS cnt FROM games").fetchone()["cnt"]
-    conn.close()
-
-    if API_SYNC_PAUSED:
-        if count > 0:
-            compute_predictions()
-        else:
-            print("Startup sync skipped: API_SYNC_PAUSED=true and games table is empty.")
-    elif count == 0:
-        try:
-            _launch_background_sync("startup_empty")
-        except Exception as exc:
-            print(f"Initial sync skipped/failed on startup: {exc}")
-    elif AUTO_SYNC_ON_STARTUP:
-        try:
-            _launch_background_sync("startup")
-        except Exception as exc:
-            print(f"Startup sync skipped/failed: {exc}")
-    else:
-        compute_predictions()
-
-    _ensure_scheduler_started()
+    # Non-blocking so Render detects the bound port immediately
+    threading.Thread(target=_post_boot_init, name="pitch-boot-init", daemon=True).start()
 
 
 @app.get("/")
