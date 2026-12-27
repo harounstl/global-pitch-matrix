@@ -22,6 +22,7 @@ from engine import (
 )
 from fetcher import QuotaGuardError, get_quota_status, sync_all
 from filters import is_restricted_fixture
+from routes.matrix_lab import router as matrix_lab_router
 from seed_qualified_leagues import refresh_qualified_leagues_from_db
 
 app = FastAPI(title="Global Pitch Matrix")
@@ -31,6 +32,8 @@ STATIC_DIR = BASE_DIR / "static"
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+app.include_router(matrix_lab_router)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 AUTO_SYNC_ENABLED = os.getenv("AUTO_SYNC_ENABLED", "false").lower() in ("1", "true", "yes")
@@ -313,7 +316,6 @@ def _post_boot_init() -> None:
 
 @app.on_event("startup")
 def on_startup():
-    # Non-blocking so Render detects the bound port immediately
     threading.Thread(target=_post_boot_init, name="pitch-boot-init", daemon=True).start()
 
 
