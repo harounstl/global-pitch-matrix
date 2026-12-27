@@ -754,3 +754,128 @@ def api_archive_csv(
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+@app.get("/admin/reset")
+def admin_reset_page():
+    """Mobile-friendly one-tap Fresh Start page."""
+    from fastapi.responses import HTMLResponse
+    html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pitch Matrix — Fresh Start</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;display:flex;justify-content:center;align-items:center;min-height:90vh}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:24px;max-width:420px;width:100%}
+  h1{margin:0 0 8px;font-size:20px}
+  p{font-size:14px;color:#94a3b8;line-height:1.45}
+  label{display:flex;align-items:center;gap:8px;font-size:14px;margin:10px 0}
+  input[type=password]{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:15px;margin:8px 0 14px}
+  button{width:100%;padding:14px;border:0;border-radius:10px;background:#ef4444;color:#fff;font-size:16px;font-weight:700;cursor:pointer}
+  button:disabled{opacity:.6}
+  pre{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:12px;font-size:12px;overflow:auto;margin-top:16px;display:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Fresh Start Database Reset</h1>
+  <p>Clears <b>games</b>, <b>predictions</b>, <b>prediction_ledger</b>, and <b>investigation_snapshots</b> so syncs stay fast.</p>
+  <input id="tok" type="password" placeholder="SYNC_TOKEN (leave blank if not set)">
+  <label><input id="cache" type="checkbox"> Also clear remarks_cache</label>
+  <label><input id="sync" type="checkbox" checked> Run 1-day NS sync right after reset</label>
+  <button id="btn" onclick="doReset()">Reset Database Now</button>
+  <pre id="out"></pre>
+</div>
+<script>
+async function doReset(){
+  if(!confirm("Clear all Pitch Matrix tables now?")) return;
+  const btn = document.getElementById("btn");
+  const out = document.getElementById("out");
+  btn.disabled = true; btn.textContent = "Resetting...";
+  out.style.display = "block"; out.textContent = "Working...";
+  const tok = document.getElementById("tok").value.trim();
+  const clearCache = document.getElementById("cache").checked;
+  const doSync = document.getElementById("sync").checked;
+  const qs = new URLSearchParams({clear_remarks_cache: clearCache, run_sync: doSync});
+  try {
+    const res = await fetch("/api/admin/reset?" + qs.toString(), {
+      method: "POST",
+      headers: tok ? {"X-Sync-Token": tok} : {}
+    });
+    const data = await res.json();
+    out.textContent = JSON.stringify(data, null, 2);
+    btn.textContent = res.ok ? "Done — Fresh Start Complete" : "Failed — Check Output";
+  } catch (e) {
+    out.textContent = String(e);
+    btn.textContent = "Error — Try Again";
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@app.post("/api/admin/reset")
+def api_admin_reset(
+    clear_remarks_cache: bool = Query(default=False),
+    run_sync: bool = Query(default=True),
+    x_sync_token: str | None = Header(default=None),
+):
+    """
+    One-tap database reset endpoint for SQLite and PostgreSQL.
+    Protected by SYNC_TOKEN if that env var is configured.
+    """
+    if SYNC_TOKEN and x_sync_token != SYNC_TOKEN:
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Sync-Token")
+
+    init_db()
+    tables = [
+        "predictions",
+        "prediction_ledger",
+        "investigation_snapshots",
+        "games",
+    ]
+    if clear_remarks_cache:
+        tables.append("remarks_cache")
+
+    conn = get_conn()
+    cleared = {}
+    try:
+        is_pg = getattr(conn, "is_postgres", False)
+        for tbl in tables:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+            cleared[tbl] = (row["cnt"] if isinstance(row, dict) else row[0]) if row else 0
+            if is_pg:
+                conn.execute(f"TRUNCATE TABLE {tbl} RESTART IDENTITY CASCADE")
+            else:
+                conn.execute(f"DELETE FROM {tbl}")
+        conn.commit()
+        if not is_pg:
+            raw = getattr(conn, "_conn", None)
+            if raw is not None:
+                raw.execute("VACUUM")
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Reset failed: {exc}")
+    finally:
+        conn.close()
+
+    sync_result = None
+    if run_sync:
+        try:
+            sync_result = sync_all(days_span=0, history_days=0)
+        except QuotaGuardError as qexc:
+            sync_result = {"status": "skipped_guard", "detail": str(qexc)}
+        except Exception as sexc:
+            sync_result = {"status": "sync_error", "detail": str(sexc)}
+
+    return {
+        "ok": True,
+        "rows_cleared": cleared,
+        "sync": sync_result,
+    }
