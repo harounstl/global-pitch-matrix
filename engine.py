@@ -1,16 +1,12 @@
 """
 Safe-side Halftime (1H Over 0.5), Direct Win (1 / 2), and Full-Time (Over 2.5 FT)
-prediction engine for global football (men's only; Japan & Australia blocked).
-Skips fixtures that fail the matrix requirements and captures passing records
-immediately on sync.
-Maintains a rolling 24h ACTIVE_24H slate and persistent ARCHIVE snapshots
-(weekly, monthly, yearly) for football investigation.
+prediction engine for global football (men's only; strict regional exclusions).
+Fixtures-in -> matrix-out -> capture-only ledger & snapshots (no FT settlement chasing).
 Never treats missing/None half values as 0 goals.
 """
 from datetime import datetime, timezone
 import hashlib
 import math
-import os
 
 from db import get_conn, init_db
 from filters import is_restricted_fixture
@@ -79,10 +75,6 @@ def _half_step(val: float) -> float:
 
 
 def compute_rank_score(row: dict, history_backed: bool = False) -> float:
-    """
-    Composite score for Top 5 / Top 10 / Overall ranking so ties in flat
-    prematch ft_conf still separate fixtures by index, goal edge, and 1X2 spread.
-    """
     overall = float(row.get("overall_conf") or 0.0)
     idx_mag = min(abs(float(row.get("matrix_index") or 0.0)), 25.0)
     ft_edge = max(-1.5, min(2.5, float(row.get("ft_total_proj") or 0.0) - FIXED_FT_LINE))
@@ -500,6 +492,7 @@ def _ensure_snapshot_table(conn):
 
 
 def _sync_ledger(conn, rows_to_sync: list):
+    """Capture-only ledger sync: saves predictions without chasing FT settlements."""
     _ensure_ledger_columns(conn)
     now_str = _now_iso()
 
@@ -556,57 +549,9 @@ def _sync_ledger(conn, rows_to_sync: list):
                 ),
             )
 
-    pending = conn.execute(
-        """
-        SELECT l.game_id, l.h1_line, l.ft_line,
-               g.home_q1, g.home_q2, g.away_q1, g.away_q2,
-               g.home_total, g.away_total
-        FROM prediction_ledger l
-        JOIN games g ON g.game_id = l.game_id
-        WHERE g.status_short = 'FT'
-          AND l.ft_result = 'PENDING'
-        """
-    ).fetchall()
-
-    for p in pending:
-        if _is_demo_game_id(p["game_id"]):
-            continue
-        ft_tot = (
-            p["home_total"] + p["away_total"]
-            if None not in (p["home_total"], p["away_total"])
-            else None
-        )
-        h1_tot = (
-            p["home_q1"] + (p["home_q2"] or 0) + p["away_q1"] + (p["away_q2"] or 0)
-            if None not in (p["home_q1"], p["away_q1"])
-            else None
-        )
-        ft_res = "PENDING"
-        if ft_tot is not None and p["ft_line"] is not None:
-            ft_res = "WIN" if ft_tot > p["ft_line"] else ("PUSH" if ft_tot == p["ft_line"] else "LOSS")
-
-        h1_res = "PENDING"
-        if h1_tot is not None and p["h1_line"] is not None:
-            h1_res = "WIN" if h1_tot > p["h1_line"] else ("PUSH" if h1_tot == p["h1_line"] else "LOSS")
-
-        conn.execute(
-            """
-            UPDATE prediction_ledger
-            SET actual_h1_total = ?,
-                actual_ft_total = ?,
-                actual_home_total = ?,
-                actual_away_total = ?,
-                h1_result = ?,
-                ft_result = ?,
-                status_short = 'FT',
-                settled_at = ?
-            WHERE game_id = ?
-            """,
-            (h1_tot, ft_tot, p["home_total"], p["away_total"], h1_res, ft_res, now_str, p["game_id"]),
-        )
-
 
 def _sync_snapshots(conn, rows_to_sync: list):
+    """Capture-only snapshot sync: archives rolling 24h windows without FT settlement updates."""
     _ensure_snapshot_table(conn)
     now_dt = datetime.now(timezone.utc)
     now_str = _now_iso()
@@ -679,41 +624,12 @@ def _sync_snapshots(conn, rows_to_sync: list):
                 (s["snapshot_id"],),
             )
 
-    settled = conn.execute(
-        """
-        SELECT game_id, actual_h1_total, actual_ft_total, h1_result, ft_result, settled_at
-        FROM prediction_ledger
-        WHERE ft_result != 'PENDING'
-        """
-    ).fetchall()
-    for row in settled:
-        if _is_demo_game_id(row["game_id"]):
-            continue
-        conn.execute(
-            """
-            UPDATE investigation_snapshots
-            SET status_short = 'FT',
-                actual_h1_total = COALESCE(actual_h1_total, ?),
-                actual_ft_total = COALESCE(actual_ft_total, ?),
-                h1_result = CASE WHEN h1_result = 'PENDING' THEN ? ELSE h1_result END,
-                ft_result = CASE WHEN ft_result = 'PENDING' THEN ? ELSE ft_result END,
-                settled_at = COALESCE(settled_at, ?)
-            WHERE game_id = ?
-            """,
-            (
-                row["actual_h1_total"], row["actual_ft_total"],
-                row["h1_result"], row["ft_result"], row["settled_at"] or now_str,
-                row["game_id"],
-            ),
-        )
-
 
 def compute_predictions() -> list:
     init_db()
     conn = get_conn()
     try:
         fixtures = conn.execute("SELECT * FROM games WHERE status_short != 'FT' ORDER BY game_date ASC").fetchall()
-        allow_api = os.getenv("REMARKS_API_LOOKUP", "0") == "1"
 
         history_backed, baseline_rows, ledger_candidates = [], [], []
         for f in fixtures:
@@ -742,7 +658,7 @@ def compute_predictions() -> list:
                     "rank_tier": "PREMATCH", **baseline_metrics,
                 }
                 gate = evaluate_fixture_gate(
-                    conn, row, row["home_potential_ft_over"], row["away_potential_ft_over"], allow_api_lookup=allow_api
+                    conn, row, row["home_potential_ft_over"], row["away_potential_ft_over"], allow_api_lookup=False
                 )
                 row["blocked"] = gate["blocked"]
                 row["remarks"] = gate["remarks"]
@@ -781,7 +697,7 @@ def compute_predictions() -> list:
                 "h2h_sample": h2h["n"], "home_last5_sample": min(5, h8["n"]), "away_last5_sample": min(5, a8["n"]),
                 **matrix_metrics,
             }
-            gate = evaluate_fixture_gate(conn, row, home_pot, away_pot, allow_api_lookup=allow_api)
+            gate = evaluate_fixture_gate(conn, row, home_pot, away_pot, allow_api_lookup=False)
             row["blocked"] = gate["blocked"]
             row["remarks"] = gate["remarks"]
             row["_rank_score"] = compute_rank_score(row, history_backed=True)
