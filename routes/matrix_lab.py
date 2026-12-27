@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Body, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import APIRouter, Body, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from adapters.football_data_org import fetch_football_data_csv
 from matrix_lab import LabWeights, analyze_csv_bytes
 
 router = APIRouter()
@@ -66,6 +67,9 @@ MATRIX_LAB_HTML = """<!doctype html>
       border: 1px solid #334155;
       font-weight: 500;
     }
+    button.success {
+      background: #0f766e;
+    }
     button.mini {
       padding: 5px 8px;
       font-size: 12px;
@@ -96,6 +100,16 @@ MATRIX_LAB_HTML = """<!doctype html>
       background: #3b2f0b;
       border: 1px solid #eab308;
       color: #fde68a;
+      padding: 10px 12px;
+      border-radius: 6px;
+      margin-bottom: 14px;
+      font-size: 13px;
+      display: none;
+    }
+    .err {
+      background: #3f1518;
+      border: 1px solid #ef4444;
+      color: #fecaca;
       padding: 10px 12px;
       border-radius: 6px;
       margin-bottom: 14px;
@@ -172,11 +186,13 @@ MATRIX_LAB_HTML = """<!doctype html>
     <label><input id="excludeRegion" type="checkbox" checked /> Exclude Ivory-Coast</label>
     <label>Min score <input id="minScore" type="number" step="0.1" value="0" style="width:78px" /></label>
     <button id="runBtn" type="button">Run Math</button>
+    <button id="fetchFdBtn" type="button" class="success">Fetch football-data.org</button>
+    <button id="downloadFdBtn" type="button" class="secondary">Download FD CSV</button>
   </div>
 
   <div class="session-box">
     <div class="session-row">
-      <input id="teamSearchInput" type="text" placeholder="Team name (e.g. Egnatia Rrogozhine)" />
+      <input id="teamSearchInput" type="text" placeholder="Team name (e.g. Arsenal)" />
       <button id="searchTeamBtn" type="button" class="secondary">Search Team</button>
       <input id="manualNoteInput" type="text" placeholder="Manual note (e.g. W-D-W-L-W, 3/5 O2.5)" />
       <button id="attachNoteBtn" type="button">Attach (Session Only)</button>
@@ -185,6 +201,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     <div class="hint">Memory only: notes stay in this open tab until refresh/close; nothing is saved to disk or database.</div>
   </div>
 
+  <div id="errBox" class="err"></div>
   <div id="warnBox" class="warn"></div>
   <div id="summary"></div>
   <div class="table-wrap">
@@ -209,6 +226,9 @@ MATRIX_LAB_HTML = """<!doctype html>
 
   <script>
     const runBtn = document.getElementById("runBtn");
+    const fetchFdBtn = document.getElementById("fetchFdBtn");
+    const downloadFdBtn = document.getElementById("downloadFdBtn");
+    const errBox = document.getElementById("errBox");
     const warnBox = document.getElementById("warnBox");
     const summary = document.getElementById("summary");
     const rowsBody = document.getElementById("rowsBody");
@@ -218,7 +238,6 @@ MATRIX_LAB_HTML = """<!doctype html>
     const attachNoteBtn = document.getElementById("attachNoteBtn");
     const clearSessionBtn = document.getElementById("clearSessionBtn");
 
-    // Ephemeral in-memory map for this tab only (no localStorage/cookies/backend persistence)
     const sessionTeamNotes = new Map();
     let latestRows = [];
 
@@ -237,6 +256,16 @@ MATRIX_LAB_HTML = """<!doctype html>
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        errBox.style.display = "none";
+        errBox.textContent = "";
+      } else {
+        errBox.style.display = "block";
+        errBox.textContent = msg;
+      }
     }
 
     function openTeamSearch(teamName) {
@@ -261,7 +290,6 @@ MATRIX_LAB_HTML = """<!doctype html>
     function renderRows() {
       rowsBody.innerHTML = latestRows.map((r, idx) => {
         const note = findRowNote(r.fixture);
-        const homeTeam = String(r.fixture || "").split(" vs ")[0]?.trim() || r.fixture;
         return `
           <tr>
             <td class="num"><strong>${esc(r.lab_score)}</strong></td>
@@ -279,6 +307,35 @@ MATRIX_LAB_HTML = """<!doctype html>
       }).join("");
     }
 
+    async function analyzeCsvText(csvText) {
+      showError("");
+      const exclude = document.getElementById("excludeRegion").checked;
+      const minScore = document.getElementById("minScore").value || "0";
+
+      const url = `/api/matrix-lab/csv?exclude_africa_sample=${exclude}&min_score=${encodeURIComponent(minScore)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "text/csv; charset=utf-8" },
+        body: csvText,
+      });
+      if (!res.ok) {
+        showError(`CSV analysis failed (${res.status}): ${await res.text()}`);
+        return;
+      }
+      const data = await res.json();
+
+      if (data.flat_confidence_warning) {
+        warnBox.style.display = "block";
+        warnBox.textContent = "Notice: ft_conf has zero variance across this CSV; lab_score ignores flat confidence.";
+      } else {
+        warnBox.style.display = "none";
+      }
+
+      summary.textContent = `Parsed: ${data.total_parsed} | Excluded: ${data.skipped_by_region} | Evaluated: ${data.evaluated} | Qualified: ${data.qualified_count}`;
+      latestRows = data.rows || [];
+      renderRows();
+    }
+
     rowsBody.addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-row-idx]");
       if (!btn) return;
@@ -286,8 +343,7 @@ MATRIX_LAB_HTML = """<!doctype html>
       if (!row) return;
       const homeTeam = String(row.fixture || "").split(" vs ")[0]?.trim() || row.fixture;
       teamSearchInput.value = homeTeam;
-      const existing = sessionTeamNotes.get(normKey(homeTeam)) || "";
-      manualNoteInput.value = existing;
+      manualNoteInput.value = sessionTeamNotes.get(normKey(homeTeam)) || "";
       openTeamSearch(homeTeam);
     });
 
@@ -316,34 +372,56 @@ MATRIX_LAB_HTML = """<!doctype html>
 
     runBtn.addEventListener("click", async () => {
       const file = document.getElementById("csvFile").files[0];
-      if (!file) return;
-      const csvText = await file.text();
-      const exclude = document.getElementById("excludeRegion").checked;
-      const minScore = document.getElementById("minScore").value || "0";
-
-      const url = `/api/matrix-lab/csv?exclude_africa_sample=${exclude}&min_score=${encodeURIComponent(minScore)}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "text/csv; charset=utf-8" },
-        body: csvText,
-      });
-      const data = await res.json();
-
-      if (data.flat_confidence_warning) {
-        warnBox.style.display = "block";
-        warnBox.textContent = "Notice: ft_conf has zero variance across this CSV; lab_score ignores flat confidence.";
-      } else {
-        warnBox.style.display = "none";
+      if (!file) {
+        showError("Select a CSV file first, or click Fetch football-data.org.");
+        return;
       }
+      const csvText = await file.text();
+      await analyzeCsvText(csvText);
+    });
 
-      summary.textContent = `Parsed: ${data.total_parsed} | Excluded: ${data.skipped_by_region} | Evaluated: ${data.evaluated} | Qualified: ${data.qualified_count}`;
-      latestRows = data.rows || [];
-      renderRows();
+    fetchFdBtn.addEventListener("click", async () => {
+      showError("");
+      summary.textContent = "Fetching upcoming fixtures from football-data.org...";
+      const res = await fetch("/api/matrix-lab/football-data?days_ahead=2");
+      if (!res.ok) {
+        summary.textContent = "";
+        showError(await res.text());
+        return;
+      }
+      const csvText = await res.text();
+      await analyzeCsvText(csvText);
+    });
+
+    downloadFdBtn.addEventListener("click", () => {
+      window.open("/api/matrix-lab/football-data?days_ahead=2&download=true", "_blank", "noopener");
     });
   </script>
 </body>
 </html>
 """
+
+
+@router.get("/api/matrix-lab/football-data")
+def matrix_lab_football_data(
+    days_ahead: int = Query(default=2, ge=1, le=7),
+    status: str = Query(default="SCHEDULED,TIMED"),
+    competitions: str | None = Query(default=None),
+    download: bool = Query(default=False),
+):
+    try:
+        csv_bytes, count = fetch_football_data_csv(
+            days_ahead=days_ahead,
+            status=status,
+            competitions=competitions,
+        )
+    except Exception as exc:
+        return JSONResponse({"error": str(exc), "hint": "Ensure FOOTBALL_DATA_TOKEN is set in Render env vars."}, status_code=400)
+
+    headers = {"X-Match-Count": str(count)}
+    if download:
+        headers["Content-Disposition"] = 'attachment; filename="football_data_snapshot.csv"'
+    return Response(content=csv_bytes, media_type="text/csv; charset=utf-8", headers=headers)
 
 
 @router.post("/api/matrix-lab/csv")
