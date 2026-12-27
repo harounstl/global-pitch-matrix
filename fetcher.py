@@ -1,16 +1,18 @@
 """
-Real-time & scheduled data fetcher for API-Sports (api-football.com) v3.
-Fetches recent finished results and upcoming fixtures and normalizes
-game_date timestamps to UTC ISO-8601 (+00:00).
+Fixtures-only data fetcher for API-Sports (api-football.com) v3.
+Pulls scheduled (NS) fixtures only, enforces strict quota/cooldown guards,
+and normalizes game_date timestamps to UTC ISO-8601 (+00:00).
 """
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import requests
 from dotenv import load_dotenv
 
-from db import get_conn, init_db, upsert_game
-from filters import is_blocked_country, is_restricted_fixture
+from db import init_db, upsert_game
+from filters import BLOCKED_COUNTRIES, is_blocked_country, is_restricted_fixture
 from mock_data import generate_mock_games
 
 load_dotenv()
@@ -33,8 +35,9 @@ API_KEY = (
 ).strip()
 USE_MOCK = os.getenv("USE_MOCK_DATA", "false").lower() in ("1", "true", "yes")
 REQUEST_TIMEOUT_SEC = float(os.getenv("API_SYNC_TIMEOUT_SEC", "12"))
+MAX_CALLS_PER_SYNC = int(os.getenv("MAX_CALLS_PER_SYNC", "1"))
+MIN_SYNC_COOLDOWN_SEC = int(os.getenv("MIN_SYNC_COOLDOWN_SEC", "3600"))  # 1 hour default
 
-EXCLUDED_COUNTRIES = {"japan", "australia"}
 EXCLUDED_LEAGUE_KEYWORDS = (
     "u17", "u18", "u19", "u20", "u21", "u23",
     "youth", "reserve", "reserves", "friendly", "friendlies",
@@ -57,26 +60,60 @@ STATUS_MAP = {
     "ABD": ("CANC", "Abandoned"),
 }
 
+_quota_lock = threading.Lock()
+_last_api_call_ts: float = 0.0
+_quota_blocked: bool = False
+_quota_block_reason: str = ""
+_calls_this_day: int = 0
+_calls_day_utc: str = ""
+_last_remaining: int | None = None
+_last_limit: int | None = None
+
 
 class QuotaGuardError(RuntimeError):
-    """Compatibility exception kept for callers importing QuotaGuardError."""
+    """Raised when sync is blocked by cooldown, call cap, or API suspension/quota errors."""
+
+
+def _reset_day_counter_if_needed() -> str:
+    global _calls_this_day, _calls_day_utc, _quota_blocked, _quota_block_reason
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _calls_day_utc != today:
+        _calls_day_utc = today
+        _calls_this_day = 0
+        # Keep auth/suspension blocks until restart/key rotation
+        if "suspended" not in _quota_block_reason.lower() and "401" not in _quota_block_reason and "403" not in _quota_block_reason:
+            _quota_blocked = False
+            _quota_block_reason = ""
+    return today
 
 
 def get_quota_status() -> dict:
-    """Kept for compatibility with callers expecting quota metadata."""
-    return {
-        "provider": "api-football.com",
-        "base_url": API_BASE,
-        "key_configured": bool(API_KEY),
-        "day_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        "blocked": False,
-        "guard_enabled": False,
-    }
+    """Returns live quota & guard metadata tracked in memory."""
+    with _quota_lock:
+        today = _reset_day_counter_if_needed()
+        pct_used = None
+        if _last_limit and _last_remaining is not None and _last_limit > 0:
+            pct_used = round(100.0 * (_last_limit - _last_remaining) / _last_limit, 1)
+        return {
+            "provider": "api-football.com",
+            "base_url": API_BASE,
+            "key_configured": bool(API_KEY),
+            "day_utc": today,
+            "calls_today": _calls_this_day,
+            "max_calls_per_sync": MAX_CALLS_PER_SYNC,
+            "cooldown_sec": MIN_SYNC_COOLDOWN_SEC,
+            "remaining": _last_remaining,
+            "limit": _last_limit,
+            "pct_used": pct_used,
+            "blocked": _quota_blocked,
+            "block_reason": _quota_block_reason or None,
+            "guard_enabled": True,
+        }
 
 
 def is_excluded_league(league_name: str, country: str = "") -> bool:
     c_norm = (country or "").strip().lower()
-    if c_norm in EXCLUDED_COUNTRIES or is_blocked_country(c_norm):
+    if c_norm in BLOCKED_COUNTRIES or is_blocked_country(c_norm):
         return True
     name_l = (league_name or "").strip().lower()
     if any(k in name_l for k in EXCLUDED_LEAGUE_KEYWORDS):
@@ -170,33 +207,83 @@ def _iter_dates(date_from: str, date_to: str) -> list[str]:
     return days
 
 
-def fetch_matches_range(date_from: str, date_to: str) -> list[dict]:
+def _record_rate_headers(resp: requests.Response) -> None:
+    global _last_remaining, _last_limit
+    rem = resp.headers.get("x-ratelimit-requests-remaining") or resp.headers.get("X-RateLimit-Remaining")
+    lim = resp.headers.get("x-ratelimit-requests-limit") or resp.headers.get("X-RateLimit-Limit")
+    try:
+        if rem is not None:
+            _last_remaining = int(rem)
+        if lim is not None:
+            _last_limit = int(lim)
+    except ValueError:
+        pass
+
+
+def fetch_matches_range(date_from: str, date_to: str, status_filter: str = "NS") -> list[dict]:
     """
-    Fetches fixtures for each day between date_from and date_to (inclusive)
-    from API-Sports v3 using header x-apisports-key.
+    Fetches scheduled (NS) fixtures only for target dates with strict call caps,
+    cooldown enforcement, and immediate abort on 401/403/429 or account suspension.
     """
+    global _last_api_call_ts, _quota_blocked, _quota_block_reason, _calls_this_day
     if not API_KEY:
         raise RuntimeError("API_FOOTBALL_KEY is not set")
+
+    with _quota_lock:
+        _reset_day_counter_if_needed()
+        if _quota_blocked:
+            raise QuotaGuardError(f"Blocked: {_quota_block_reason}")
+        now_ts = time.time()
+        elapsed = now_ts - _last_api_call_ts
+        if _last_api_call_ts > 0 and elapsed < MIN_SYNC_COOLDOWN_SEC:
+            wait_sec = int(MIN_SYNC_COOLDOWN_SEC - elapsed)
+            raise QuotaGuardError(f"Cooldown active; wait {wait_sec}s before next API sync.")
 
     headers = {"x-apisports-key": API_KEY}
     parsed: list[dict] = []
     seen_ids: set[int] = set()
+    calls_made = 0
 
     for day_str in _iter_dates(date_from, date_to):
+        if calls_made >= MAX_CALLS_PER_SYNC:
+            break
+
+        params = {"date": day_str, "timezone": "UTC"}
+        if status_filter:
+            params["status"] = status_filter
+
+        with _quota_lock:
+            _last_api_call_ts = time.time()
+            _calls_this_day += 1
+        calls_made += 1
+
         resp = requests.get(
             f"{API_BASE}/fixtures",
             headers=headers,
-            params={"date": day_str, "timezone": "UTC"},
+            params=params,
             timeout=REQUEST_TIMEOUT_SEC,
         )
-        if resp.status_code == 429:
-            raise RuntimeError("API-Sports rate limit reached. Wait and retry.")
+        _record_rate_headers(resp)
+
+        if resp.status_code in (401, 403, 429):
+            reason = f"API-Sports HTTP {resp.status_code}: {resp.text[:200]}"
+            with _quota_lock:
+                _quota_blocked = True
+                _quota_block_reason = reason
+            raise QuotaGuardError(reason)
+
         if not resp.ok:
             raise RuntimeError(f"API-Sports HTTP {resp.status_code}: {resp.text[:300]}")
 
         data = resp.json()
         errors = data.get("errors")
         if errors:
+            err_str = str(errors)
+            if any(k in err_str.lower() for k in ("suspend", "limit", "quota", "access", "key")):
+                with _quota_lock:
+                    _quota_blocked = True
+                    _quota_block_reason = err_str[:200]
+                raise QuotaGuardError(f"API-Sports error: {err_str}")
             raise RuntimeError(f"API-Sports error: {errors}")
 
         for item in data.get("response", []):
@@ -219,31 +306,15 @@ def fetch_matches_range(date_from: str, date_to: str) -> list[dict]:
     return parsed
 
 
-def _purge_stale_other_api_games(valid_league_ids: set[int]) -> None:
-    """Removes leftover non-FT fixtures from previous API providers so live cards stay clean."""
-    if not valid_league_ids:
-        return
-    conn = get_conn()
-    try:
-        placeholders = ",".join("?" for _ in valid_league_ids)
-        conn.execute(
-            f"DELETE FROM games WHERE status_short != 'FT' AND league_id NOT IN ({placeholders})",
-            tuple(valid_league_ids),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def _capture_matrix_immediately() -> int:
     from engine import compute_predictions
     preds = compute_predictions()
     return len(preds)
 
 
-def sync_all(date_str: str | None = None, days_span: int = 1, history_days: int = 1) -> dict:
+def sync_all(date_str: str | None = None, days_span: int = 0, history_days: int = 0) -> dict:
     """
-    Pulls past `history_days` of matches + upcoming `days_span` fixtures.
+    Fixtures-only sync: defaults to today's NS slate only (0 history days, 1 API call max).
     """
     init_db()
     base_dt = (
@@ -251,7 +322,7 @@ def sync_all(date_str: str | None = None, days_span: int = 1, history_days: int 
         if date_str
         else datetime.now(EAT_TZ)
     )
-    safe_history = min(max(0, history_days), 2)
+    safe_history = min(max(0, history_days), 0)
     safe_future = min(max(0, days_span), 1)
     date_from = (base_dt - timedelta(days=safe_history)).strftime("%Y-%m-%d")
     date_to = (base_dt + timedelta(days=safe_future)).strftime("%Y-%m-%d")
@@ -281,11 +352,7 @@ def sync_all(date_str: str | None = None, days_span: int = 1, history_days: int 
     if not API_KEY:
         raise RuntimeError("USE_MOCK_DATA is false, but API_FOOTBALL_KEY is missing")
 
-    games = fetch_matches_range(date_from, date_to)
-    valid_leagues = {g["league_id"] for g in games if g.get("league_id")}
-    if valid_leagues:
-        _purge_stale_other_api_games(valid_leagues)
-
+    games = fetch_matches_range(date_from, date_to, status_filter="NS")
     for g in games:
         upsert_game(g)
 
