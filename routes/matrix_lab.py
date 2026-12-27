@@ -43,12 +43,12 @@ MATRIX_LAB_HTML = """<!doctype html>
       max-width: 100%;
       font-size: 13px;
     }
-    input[type="number"] {
+    input[type="number"], input[type="text"] {
       background: #111827;
       color: #e6edf7;
       border: 1px solid #334155;
       border-radius: 6px;
-      padding: 6px 8px;
+      padding: 7px 9px;
       font-size: 14px;
     }
     button {
@@ -56,10 +56,41 @@ MATRIX_LAB_HTML = """<!doctype html>
       color: #fff;
       border: 0;
       border-radius: 6px;
-      padding: 9px 16px;
+      padding: 9px 14px;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
+    }
+    button.secondary {
+      background: #1e293b;
+      border: 1px solid #334155;
+      font-weight: 500;
+    }
+    button.mini {
+      padding: 5px 8px;
+      font-size: 12px;
+    }
+    .session-box {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .session-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .session-row input[type="text"] {
+      flex: 1 1 180px;
+      min-width: 140px;
+    }
+    .hint {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #94a3b8;
     }
     .warn {
       background: #3b2f0b;
@@ -87,7 +118,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
     table {
       width: 100%;
-      min-width: 680px;
+      min-width: 820px;
       border-collapse: collapse;
       font-size: 13px;
     }
@@ -114,11 +145,22 @@ MATRIX_LAB_HTML = """<!doctype html>
     .badge-no {
       color: #94a3b8;
     }
+    .note-pill {
+      display: inline-block;
+      background: #172554;
+      border: 1px solid #3b82f6;
+      color: #bfdbfe;
+      border-radius: 5px;
+      padding: 2px 6px;
+      font-size: 12px;
+      max-width: 240px;
+      white-space: normal;
+    }
     @media (max-width: 600px) {
       body { padding: 12px; }
       .bar { flex-direction: column; align-items: stretch; }
-      button { width: 100%; }
-      table { min-width: 620px; font-size: 12px; }
+      .bar button { width: 100%; }
+      table { min-width: 760px; font-size: 12px; }
       th, td { padding: 8px 6px; }
     }
   </style>
@@ -131,6 +173,18 @@ MATRIX_LAB_HTML = """<!doctype html>
     <label>Min score <input id="minScore" type="number" step="0.1" value="0" style="width:78px" /></label>
     <button id="runBtn" type="button">Run Math</button>
   </div>
+
+  <div class="session-box">
+    <div class="session-row">
+      <input id="teamSearchInput" type="text" placeholder="Team name (e.g. Egnatia Rrogozhine)" />
+      <button id="searchTeamBtn" type="button" class="secondary">Search Team</button>
+      <input id="manualNoteInput" type="text" placeholder="Manual note (e.g. W-D-W-L-W, 3/5 O2.5)" />
+      <button id="attachNoteBtn" type="button">Attach (Session Only)</button>
+      <button id="clearSessionBtn" type="button" class="secondary">Clear Session</button>
+    </div>
+    <div class="hint">Memory only: notes stay in this open tab until refresh/close; nothing is saved to disk or database.</div>
+  </div>
+
   <div id="warnBox" class="warn"></div>
   <div id="summary"></div>
   <div class="table-wrap">
@@ -145,16 +199,37 @@ MATRIX_LAB_HTML = """<!doctype html>
           <th class="nowrap">1 / X / 2</th>
           <th class="nowrap">FT Pick</th>
           <th class="nowrap">Pass</th>
+          <th class="nowrap">Session Note</th>
+          <th class="nowrap">Lookup</th>
         </tr>
       </thead>
       <tbody id="rowsBody"></tbody>
     </table>
   </div>
+
   <script>
     const runBtn = document.getElementById("runBtn");
     const warnBox = document.getElementById("warnBox");
     const summary = document.getElementById("summary");
     const rowsBody = document.getElementById("rowsBody");
+    const teamSearchInput = document.getElementById("teamSearchInput");
+    const manualNoteInput = document.getElementById("manualNoteInput");
+    const searchTeamBtn = document.getElementById("searchTeamBtn");
+    const attachNoteBtn = document.getElementById("attachNoteBtn");
+    const clearSessionBtn = document.getElementById("clearSessionBtn");
+
+    // Ephemeral in-memory map for this tab only (no localStorage/cookies/backend persistence)
+    const sessionTeamNotes = new Map();
+    let latestRows = [];
+
+    function normKey(name) {
+      return String(name || "")
+        .normalize("NFD")
+        .replace(/[\\u0300-\\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+    }
 
     function esc(v) {
       return String(v ?? "")
@@ -163,6 +238,81 @@ MATRIX_LAB_HTML = """<!doctype html>
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
     }
+
+    function openTeamSearch(teamName) {
+      const clean = String(teamName || "").trim();
+      if (!clean) return;
+      const q = encodeURIComponent(`${clean} last 5 matches results goals`);
+      window.open(`https://www.google.com/search?q=${q}`, "_blank", "noopener");
+    }
+
+    function findRowNote(fixture) {
+      const parts = String(fixture || "").split(" vs ");
+      const notes = [];
+      for (const side of [parts[0], parts[1]]) {
+        const k = normKey(side);
+        if (k && sessionTeamNotes.has(k)) {
+          notes.push(`${side.trim()}: ${sessionTeamNotes.get(k)}`);
+        }
+      }
+      return notes.join(" | ");
+    }
+
+    function renderRows() {
+      rowsBody.innerHTML = latestRows.map((r, idx) => {
+        const note = findRowNote(r.fixture);
+        const homeTeam = String(r.fixture || "").split(" vs ")[0]?.trim() || r.fixture;
+        return `
+          <tr>
+            <td class="num"><strong>${esc(r.lab_score)}</strong></td>
+            <td>${esc(r.fixture)}</td>
+            <td class="nowrap">${esc(r.country)}</td>
+            <td>${esc(r.league_name)}</td>
+            <td class="num">${esc(r.matrix_index)}</td>
+            <td class="nowrap">${esc(r.prob_1)} / ${esc(r.prob_x)} / ${esc(r.prob_2)}</td>
+            <td class="nowrap">${esc(r.ft_pick)}</td>
+            <td class="nowrap ${r.passes_threshold ? "badge-yes" : "badge-no"}">${r.passes_threshold ? "YES" : "no"}</td>
+            <td>${note ? `<span class="note-pill">${esc(note)}</span>` : `<span class="badge-no">-</span>`}</td>
+            <td class="nowrap"><button type="button" class="secondary mini" data-row-idx="${idx}">Search</button></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    rowsBody.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-row-idx]");
+      if (!btn) return;
+      const row = latestRows[Number(btn.dataset.rowIdx)];
+      if (!row) return;
+      const homeTeam = String(row.fixture || "").split(" vs ")[0]?.trim() || row.fixture;
+      teamSearchInput.value = homeTeam;
+      const existing = sessionTeamNotes.get(normKey(homeTeam)) || "";
+      manualNoteInput.value = existing;
+      openTeamSearch(homeTeam);
+    });
+
+    searchTeamBtn.addEventListener("click", () => {
+      openTeamSearch(teamSearchInput.value);
+    });
+
+    attachNoteBtn.addEventListener("click", () => {
+      const key = normKey(teamSearchInput.value);
+      const note = manualNoteInput.value.trim();
+      if (!key) return;
+      if (note) {
+        sessionTeamNotes.set(key, note);
+      } else {
+        sessionTeamNotes.delete(key);
+      }
+      renderRows();
+    });
+
+    clearSessionBtn.addEventListener("click", () => {
+      sessionTeamNotes.clear();
+      teamSearchInput.value = "";
+      manualNoteInput.value = "";
+      renderRows();
+    });
 
     runBtn.addEventListener("click", async () => {
       const file = document.getElementById("csvFile").files[0];
@@ -187,18 +337,8 @@ MATRIX_LAB_HTML = """<!doctype html>
       }
 
       summary.textContent = `Parsed: ${data.total_parsed} | Excluded: ${data.skipped_by_region} | Evaluated: ${data.evaluated} | Qualified: ${data.qualified_count}`;
-      rowsBody.innerHTML = (data.rows || []).map(r => `
-        <tr>
-          <td class="num"><strong>${esc(r.lab_score)}</strong></td>
-          <td>${esc(r.fixture)}</td>
-          <td class="nowrap">${esc(r.country)}</td>
-          <td>${esc(r.league_name)}</td>
-          <td class="num">${esc(r.matrix_index)}</td>
-          <td class="nowrap">${esc(r.prob_1)} / ${esc(r.prob_x)} / ${esc(r.prob_2)}</td>
-          <td class="nowrap">${esc(r.ft_pick)}</td>
-          <td class="nowrap ${r.passes_threshold ? "badge-yes" : "badge-no"}">${r.passes_threshold ? "YES" : "no"}</td>
-        </tr>
-      `).join("");
+      latestRows = data.rows || [];
+      renderRows();
     });
   </script>
 </body>
