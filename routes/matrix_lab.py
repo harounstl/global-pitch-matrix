@@ -1,10 +1,10 @@
+import json
 import os
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import json
 from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -14,7 +14,8 @@ from matrix_lab import LabWeights, analyze_csv_bytes
 router = APIRouter()
 
 _ODDS_CACHE: dict[str, tuple[float, list[dict]]] = {}
-CACHE_TTL_SECONDS = 900  # 15-minute cache to protect the 500/month free quota
+_FC_CACHE: dict[str, tuple[float, list[dict]]] = {}
+CACHE_TTL_SECONDS = 900  # 15-minute cache to protect free quotas
 
 LEAGUE_TO_SPORT_KEY = {
     "premier league": "soccer_epl",
@@ -31,7 +32,7 @@ MATRIX_LAB_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Matrix Lab — CSV Analyzer</title>
+  <title>Matrix Lab — Multi-Source Analyzer</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -41,10 +42,38 @@ MATRIX_LAB_HTML = """<!doctype html>
       margin: 0;
       padding: 16px;
     }
+    .top-header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
     h1 {
       font-size: 22px;
       line-height: 1.2;
-      margin: 0 0 14px;
+      margin: 0;
+    }
+    .lab-tabs {
+      display: inline-flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .lab-tab {
+      background: #111827;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .lab-tab.active {
+      background: #1d4ed8;
+      border-color: #60a5fa;
+      color: #fff;
     }
     .bar {
       display: flex;
@@ -81,6 +110,10 @@ MATRIX_LAB_HTML = """<!doctype html>
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
     }
     button.secondary {
       background: #1e293b;
@@ -203,13 +236,21 @@ MATRIX_LAB_HTML = """<!doctype html>
   </style>
 </head>
 <body>
-  <h1>Matrix Lab (CSV Analyzer)</h1>
+  <div class="top-header">
+    <h1 id="labTitle">Matrix Lab A — Core Weighbridge</h1>
+    <div class="lab-tabs" role="tablist" aria-label="Matrix Lab Instances">
+      <button id="tabLabA" type="button" class="lab-tab active" role="tab" aria-selected="true">Matrix Lab A (Primary)</button>
+      <button id="tabLabB" type="button" class="lab-tab" role="tab" aria-selected="false">Matrix Lab B (Charts + Odds B)</button>
+    </div>
+  </div>
+
   <div class="bar">
     <input id="csvFile" type="file" accept=".csv,text/csv" />
     <label><input id="excludeRegion" type="checkbox" checked /> Exclude Ivory-Coast</label>
     <label>Min score <input id="minScore" type="number" step="0.1" value="0" style="width:78px" /></label>
     <button id="runBtn" type="button">Run Math</button>
     <button id="fetchFdBtn" type="button" class="success">Fetch football-data.org</button>
+    <button id="fetchFcBtn" type="button" class="success" style="display:none">Fetch Football Charts</button>
     <button id="downloadFdBtn" type="button" class="secondary">Download FD CSV</button>
     <button id="fetchOddsBtn" type="button" class="accent">Fetch Live Odds</button>
   </div>
@@ -223,7 +264,7 @@ MATRIX_LAB_HTML = """<!doctype html>
       <input id="oddO25Input" type="number" step="0.01" min="1.01" placeholder="O2.5" style="width:84px" />
       <button id="applyOddsBtn" type="button">Inject Odds</button>
     </div>
-    <div class="hint">Session-only odds variance engine: strips vig, computes 1X2 variance &amp; proxy matrix_index, and re-sorts rows in memory.</div>
+    <div id="engineHint" class="hint">Lab A: THE_ODDS_API_KEY + football-data.org (15m cache).</div>
   </div>
 
   <div class="session-box">
@@ -234,7 +275,7 @@ MATRIX_LAB_HTML = """<!doctype html>
       <button id="attachNoteBtn" type="button">Attach (Session Only)</button>
       <button id="clearSessionBtn" type="button" class="secondary">Clear Session</button>
     </div>
-    <div class="hint">Memory only: notes stay in this open tab until refresh/close; nothing is saved to disk or database.</div>
+    <div class="hint">Memory only: notes &amp; lab states stay in this open tab until refresh/close; nothing is saved to disk or database.</div>
   </div>
 
   <div id="errBox" class="err"></div>
@@ -262,8 +303,13 @@ MATRIX_LAB_HTML = """<!doctype html>
   </div>
 
   <script>
+    const tabLabA = document.getElementById("tabLabA");
+    const tabLabB = document.getElementById("tabLabB");
+    const labTitle = document.getElementById("labTitle");
+    const engineHint = document.getElementById("engineHint");
     const runBtn = document.getElementById("runBtn");
     const fetchFdBtn = document.getElementById("fetchFdBtn");
+    const fetchFcBtn = document.getElementById("fetchFcBtn");
     const downloadFdBtn = document.getElementById("downloadFdBtn");
     const fetchOddsBtn = document.getElementById("fetchOddsBtn");
     const applyOddsBtn = document.getElementById("applyOddsBtn");
@@ -282,15 +328,33 @@ MATRIX_LAB_HTML = """<!doctype html>
     const attachNoteBtn = document.getElementById("attachNoteBtn");
     const clearSessionBtn = document.getElementById("clearSessionBtn");
 
-    const sessionTeamNotes = new Map();
-    let latestRows = [];
+    function createLabState(key) {
+      return {
+        key,
+        notes: new Map(),
+        rows: [],
+        summaryText: "",
+        warningText: "",
+        errorText: "",
+      };
+    }
+
+    const labStates = {
+      A: createLabState("A"),
+      B: createLabState("B"),
+    };
+    let activeLab = "A";
+
+    function currentState() {
+      return labStates[activeLab];
+    }
 
     function normKey(name) {
       return String(name || "")
         .normalize("NFD")
-        .replace(/[\\u0300-\\u036f]/g, "")
+        .replace(/[\u0300-\u036f]/g, "")
         .toLowerCase()
-        .replace(/\\b(fc|cf|afc|sc|ac|cd|sd|ud|rc|fk|sk|sv|bv|calcio|club|de|da|do|dos|das)\\b/g, " ")
+        .replace(/\b(fc|cf|afc|sc|ac|cd|sd|ud|rc|fk|sk|sv|bv|calcio|club|de|da|do|dos|das)\b/g, " ")
         .replace(/[^a-z0-9]+/g, " ")
         .trim();
     }
@@ -304,6 +368,8 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
 
     function showError(msg) {
+      const st = currentState();
+      st.errorText = msg || "";
       if (!msg) {
         errBox.style.display = "none";
         errBox.textContent = "";
@@ -311,6 +377,24 @@ MATRIX_LAB_HTML = """<!doctype html>
         errBox.style.display = "block";
         errBox.textContent = msg;
       }
+    }
+
+    function showWarning(msg) {
+      const st = currentState();
+      st.warningText = msg || "";
+      if (!msg) {
+        warnBox.style.display = "none";
+        warnBox.textContent = "";
+      } else {
+        warnBox.style.display = "block";
+        warnBox.textContent = msg;
+      }
+    }
+
+    function setSummary(msg) {
+      const st = currentState();
+      st.summaryText = msg || "";
+      summary.textContent = st.summaryText;
     }
 
     function openTeamSearch(teamName) {
@@ -321,12 +405,13 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
 
     function findRowNote(fixture) {
+      const st = currentState();
       const parts = String(fixture || "").split(" vs ");
       const notes = [];
       for (const side of [parts[0], parts[1]]) {
         const k = normKey(side);
-        if (k && sessionTeamNotes.has(k)) {
-          notes.push(`${side.trim()}: ${sessionTeamNotes.get(k)}`);
+        if (k && st.notes.has(k)) {
+          notes.push(`${side.trim()}: ${st.notes.get(k)}`);
         }
       }
       return notes.join(" | ");
@@ -362,13 +447,15 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
 
     function syncOddsDropdown() {
-      oddsRowSelect.innerHTML = latestRows
+      const rows = currentState().rows;
+      oddsRowSelect.innerHTML = rows
         .map((r, i) => `<option value="${i}">${esc(r.fixture)} (${esc(r.league_name)})</option>`)
         .join("");
     }
 
     function renderRows() {
-      rowsBody.innerHTML = latestRows.map((r, idx) => {
+      const rows = currentState().rows;
+      rowsBody.innerHTML = rows.map((r, idx) => {
         const note = findRowNote(r.fixture);
         return `
           <tr>
@@ -388,7 +475,42 @@ MATRIX_LAB_HTML = """<!doctype html>
       }).join("");
     }
 
-    async function analyzeCsvText(csvText) {
+    function applyTabChrome() {
+      const isB = activeLab === "B";
+      tabLabA.classList.toggle("active", !isB);
+      tabLabB.classList.toggle("active", isB);
+      tabLabA.setAttribute("aria-selected", String(!isB));
+      tabLabB.setAttribute("aria-selected", String(isB));
+
+      labTitle.textContent = isB
+        ? "Matrix Lab B — Football Charts + Odds Key B"
+        : "Matrix Lab A — Core Weighbridge";
+      fetchFcBtn.style.display = isB ? "inline-block" : "none";
+      fetchFdBtn.style.display = isB ? "none" : "inline-block";
+      downloadFdBtn.style.display = isB ? "none" : "inline-block";
+      engineHint.textContent = isB
+        ? "Lab B: FOOTBALL_CHARTS_API_KEY fixtures + THE_ODDS_API_KEY_B (or fallback THE_ODDS_API_KEY), 15m cache."
+        : "Lab A: THE_ODDS_API_KEY + football-data.org (15m cache).";
+
+      const st = currentState();
+      showError(st.errorText);
+      showWarning(st.warningText);
+      summary.textContent = st.summaryText;
+      syncOddsDropdown();
+      renderRows();
+    }
+
+    tabLabA.addEventListener("click", () => {
+      activeLab = "A";
+      applyTabChrome();
+    });
+
+    tabLabB.addEventListener("click", () => {
+      activeLab = "B";
+      applyTabChrome();
+    });
+
+    async function analyzeCsvText(csvText, sourceLabel = "CSV") {
       showError("");
       const exclude = document.getElementById("excludeRegion").checked;
       const minScore = document.getElementById("minScore").value || "0";
@@ -406,16 +528,16 @@ MATRIX_LAB_HTML = """<!doctype html>
       const data = await res.json();
 
       if (data.flat_confidence_warning) {
-        warnBox.style.display = "block";
-        warnBox.textContent = "Notice: ft_conf has zero variance across this CSV; lab_score ignores flat confidence.";
+        showWarning("Notice: ft_conf has zero variance across this CSV; lab_score ignores flat confidence.");
       } else {
-        warnBox.style.display = "none";
+        showWarning("");
       }
 
-      summary.textContent = `Parsed: ${data.total_parsed} | Excluded: ${data.skipped_by_region} | Evaluated: ${data.evaluated} | Qualified: ${data.qualified_count}`;
-      latestRows = data.rows || [];
+      const st = currentState();
+      st.rows = data.rows || [];
       syncOddsDropdown();
       renderRows();
+      setSummary(`[Lab ${activeLab} · ${sourceLabel}] Parsed: ${data.total_parsed} | Excluded: ${data.skipped_by_region} | Evaluated: ${data.evaluated} | Qualified: ${data.qualified_count}`);
     }
 
     function matchEventToRow(row, events) {
@@ -432,25 +554,27 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
 
     fetchOddsBtn.addEventListener("click", async () => {
-      if (!latestRows.length) {
-        showError("Load fixtures first (Fetch football-data.org or upload CSV).");
+      const st = currentState();
+      if (!st.rows.length) {
+        showError("Load fixtures first (Fetch fixtures or upload CSV).");
         return;
       }
       showError("");
-      const leagues = [...new Set(latestRows.map((r) => String(r.league_name || "").trim()).filter(Boolean))];
+      const pool = activeLab === "B" ? "b" : "a";
+      const leagues = [...new Set(st.rows.map((r) => String(r.league_name || "").trim()).filter(Boolean))];
       const minScoreCutoff = Number(document.getElementById("minScore").value || 0);
       let matchedCount = 0;
 
-      summary.textContent = `Fetching live odds for ${leagues.length} league(s)...`;
+      setSummary(`[Lab ${activeLab}] Fetching live odds (${pool.toUpperCase()} key) for ${leagues.length} league(s)...`);
 
       for (const lg of leagues) {
-        const res = await fetch(`/api/matrix-lab/odds?league=${encodeURIComponent(lg)}`);
+        const res = await fetch(`/api/matrix-lab/odds?league=${encodeURIComponent(lg)}&pool=${pool}`);
         if (!res.ok) continue;
         const payload = await res.json();
         const events = payload.events || [];
         if (!events.length) continue;
 
-        for (const row of latestRows) {
+        for (const row of st.rows) {
           if (String(row.league_name || "").trim() !== lg) continue;
           const ev = matchEventToRow(row, events);
           if (!ev || !(ev.o1 > 1 && ev.ox > 1 && ev.o2 > 1)) continue;
@@ -465,15 +589,16 @@ MATRIX_LAB_HTML = """<!doctype html>
         }
       }
 
-      latestRows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
+      st.rows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
       syncOddsDropdown();
       renderRows();
-      summary.textContent = `Live odds matched: ${matchedCount} / ${latestRows.length} fixtures (re-sorted by variance lab_score).`;
+      setSummary(`[Lab ${activeLab}] Live odds matched: ${matchedCount} / ${st.rows.length} fixtures (re-sorted by variance lab_score).`);
     });
 
     applyOddsBtn.addEventListener("click", () => {
+      const st = currentState();
       const idx = Number(oddsRowSelect.value);
-      const row = latestRows[idx];
+      const row = st.rows[idx];
       if (!row) return;
       const o1 = parseFloat(odd1Input.value);
       const ox = parseFloat(oddXInput.value);
@@ -492,7 +617,7 @@ MATRIX_LAB_HTML = """<!doctype html>
           : `Var ${metrics.odds_var} (vig ${metrics.overround_pct}%)`,
         passes_threshold: Number(metrics.lab_score) >= minScoreCutoff,
       });
-      latestRows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
+      st.rows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
       syncOddsDropdown();
       renderRows();
     });
@@ -500,11 +625,11 @@ MATRIX_LAB_HTML = """<!doctype html>
     rowsBody.addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-row-idx]");
       if (!btn) return;
-      const row = latestRows[Number(btn.dataset.rowIdx)];
+      const row = currentState().rows[Number(btn.dataset.rowIdx)];
       if (!row) return;
       const homeTeam = String(row.fixture || "").split(" vs ")[0]?.trim() || row.fixture;
       teamSearchInput.value = homeTeam;
-      manualNoteInput.value = sessionTeamNotes.get(normKey(homeTeam)) || "";
+      manualNoteInput.value = currentState().notes.get(normKey(homeTeam)) || "";
       openTeamSearch(homeTeam);
     });
 
@@ -513,19 +638,21 @@ MATRIX_LAB_HTML = """<!doctype html>
     });
 
     attachNoteBtn.addEventListener("click", () => {
+      const st = currentState();
       const key = normKey(teamSearchInput.value);
       const note = manualNoteInput.value.trim();
       if (!key) return;
       if (note) {
-        sessionTeamNotes.set(key, note);
+        st.notes.set(key, note);
       } else {
-        sessionTeamNotes.delete(key);
+        st.notes.delete(key);
       }
       renderRows();
     });
 
     clearSessionBtn.addEventListener("click", () => {
-      sessionTeamNotes.clear();
+      const st = currentState();
+      st.notes.clear();
       teamSearchInput.value = "";
       manualNoteInput.value = "";
       renderRows();
@@ -534,33 +661,57 @@ MATRIX_LAB_HTML = """<!doctype html>
     runBtn.addEventListener("click", async () => {
       const file = document.getElementById("csvFile").files[0];
       if (!file) {
-        showError("Select a CSV file first, or click Fetch football-data.org.");
+        showError("Select a CSV file first, or click a Fetch button.");
         return;
       }
       const csvText = await file.text();
-      await analyzeCsvText(csvText);
+      await analyzeCsvText(csvText, "CSV");
     });
 
     fetchFdBtn.addEventListener("click", async () => {
       showError("");
-      summary.textContent = "Fetching upcoming fixtures from football-data.org...";
+      setSummary("Fetching upcoming fixtures from football-data.org...");
       const res = await fetch("/api/matrix-lab/football-data?days_ahead=2");
       if (!res.ok) {
-        summary.textContent = "";
+        setSummary("");
         showError(await res.text());
         return;
       }
       const csvText = await res.text();
-      await analyzeCsvText(csvText);
+      await analyzeCsvText(csvText, "football-data.org");
+    });
+
+    fetchFcBtn.addEventListener("click", async () => {
+      showError("");
+      setSummary("Fetching upcoming fixtures from Football Charts...");
+      const res = await fetch("/api/matrix-lab/football-charts/csv?days_ahead=3");
+      if (!res.ok) {
+        setSummary("");
+        showError(await res.text());
+        return;
+      }
+      const csvText = await res.text();
+      await analyzeCsvText(csvText, "Football Charts");
     });
 
     downloadFdBtn.addEventListener("click", () => {
       window.open("/api/matrix-lab/football-data?days_ahead=2&download=true", "_blank", "noopener");
     });
+
+    applyTabChrome();
   </script>
 </body>
 </html>
 """
+
+
+def _resolve_odds_api_key(pool: str) -> str:
+    pool_norm = (pool or "a").strip().lower()
+    if pool_norm == "b":
+        key_b = os.getenv("THE_ODDS_API_KEY_B", "").strip()
+        if key_b:
+            return key_b
+    return os.getenv("THE_ODDS_API_KEY", "").strip()
 
 
 def _fetch_odds_api_json(sport_key: str, api_key: str) -> tuple[int, list[dict] | str]:
@@ -581,27 +732,126 @@ def _fetch_odds_api_json(sport_key: str, api_key: str) -> tuple[int, list[dict] 
         return exc.code, exc.read().decode("utf-8", errors="replace")
 
 
-@router.get("/api/matrix-lab/odds")
-def get_live_odds(league: str = Query(...)):
-    api_key = os.getenv("THE_ODDS_API_KEY", "").strip()
+def _fetch_football_charts_leagues(api_key: str) -> list[dict]:
+    now = time.time()
+    cached = _FC_CACHE.get("leagues")
+    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+        return cached[1]
+
+    req = urllib.request.Request(
+        "https://api.football-charts.com/api/v1/leagues/",
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    leagues = data if isinstance(data, list) else data.get("leagues") or data.get("results") or []
+    _FC_CACHE["leagues"] = (now, leagues)
+    return leagues
+
+
+def _csv_escape(val: object) -> str:
+    s = str(val or "")
+    if any(ch in s for ch in (",", '"', "\n", "\r")):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+@router.get("/api/matrix-lab/football-charts/csv")
+def get_football_charts_csv(days_ahead: int = Query(default=3, ge=1, le=14)):
+    api_key = os.getenv("FOOTBALL_CHARTS_API_KEY", "").strip()
     if not api_key:
         return JSONResponse(
-            {"error": "THE_ODDS_API_KEY not set in Render environment variables."},
+            {"error": "FOOTBALL_CHARTS_API_KEY not set in environment variables."},
+            status_code=400,
+        )
+    try:
+        leagues = _fetch_football_charts_leagues(api_key)
+    except urllib.error.HTTPError as exc:
+        return JSONResponse(
+            {"error": exc.read().decode("utf-8", errors="replace"), "status": exc.code},
+            status_code=exc.code,
+        )
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    lines = ["game_date,country,league_name,home_team,away_team,ft_conf"]
+    count = 0
+    for lg in leagues[:8]:
+        slug = lg.get("slug") or lg.get("code") or lg.get("id")
+        if not slug:
+            continue
+        league_name = lg.get("name") or str(slug)
+        country = lg.get("country") or "Europe"
+        cache_key = f"fixtures:{slug}"
+        now = time.time()
+        cached = _FC_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+            matches = cached[1]
+        else:
+            url = f"https://api.football-charts.com/api/v1/leagues/{urllib.parse.quote(str(slug))}/matches/"
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                continue
+            matches = payload if isinstance(payload, list) else payload.get("matches") or payload.get("results") or []
+            _FC_CACHE[cache_key] = (now, matches)
+
+        for m in matches:
+            status = str(m.get("status") or "").upper()
+            if status in ("FINISHED", "FT", "CANCELLED", "POSTPONED"):
+                continue
+            home = m.get("home_team") or m.get("home") or ""
+            away = m.get("away_team") or m.get("away") or ""
+            if not home or not away:
+                continue
+            game_date = str(m.get("date") or m.get("kickoff") or "")[:10]
+            lines.append(
+                ",".join(
+                    [
+                        _csv_escape(game_date),
+                        _csv_escape(country),
+                        _csv_escape(league_name),
+                        _csv_escape(home),
+                        _csv_escape(away),
+                        "0",
+                    ]
+                )
+            )
+            count += 1
+
+    csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+    return Response(content=csv_bytes, media_type="text/csv; charset=utf-8", headers={"X-Match-Count": str(count)})
+
+
+@router.get("/api/matrix-lab/odds")
+def get_live_odds(league: str = Query(...), pool: str = Query(default="a")):
+    api_key = _resolve_odds_api_key(pool)
+    if not api_key:
+        return JSONResponse(
+            {"error": "THE_ODDS_API_KEY (or THE_ODDS_API_KEY_B for Lab B) not set in environment variables."},
             status_code=400,
         )
 
     cleaned = re.sub(r"\s+", " ", league.strip().lower())
     sport_key = LEAGUE_TO_SPORT_KEY.get(cleaned, cleaned.replace(" ", "_"))
+    cache_key = f"{(pool or 'a').strip().lower()}:{sport_key}"
     now = time.time()
 
-    cached = _ODDS_CACHE.get(sport_key)
+    cached = _ODDS_CACHE.get(cache_key)
     if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
-        return {"cached": True, "sport_key": sport_key, "events": cached[1]}
+        return {"cached": True, "pool": pool, "sport_key": sport_key, "events": cached[1]}
 
     status_code, payload = _fetch_odds_api_json(sport_key, api_key)
     if status_code != 200 or not isinstance(payload, list):
         return JSONResponse(
-            {"error": payload, "sport_key": sport_key, "status": status_code},
+            {"error": payload, "pool": pool, "sport_key": sport_key, "status": status_code},
             status_code=status_code if isinstance(status_code, int) else 400,
         )
 
@@ -629,8 +879,8 @@ def get_live_odds(league: str = Query(...)):
         if o1 and ox and o2:
             events.append({"home": home, "away": away, "o1": o1, "ox": ox, "o2": o2, "o25": o25})
 
-    _ODDS_CACHE[sport_key] = (now, events)
-    return {"cached": False, "sport_key": sport_key, "events": events}
+    _ODDS_CACHE[cache_key] = (now, events)
+    return {"cached": False, "pool": pool, "sport_key": sport_key, "events": events}
 
 
 @router.get("/api/matrix-lab/football-data")
