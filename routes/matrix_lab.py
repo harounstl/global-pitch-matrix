@@ -5,6 +5,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, timedelta
 from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -15,6 +16,7 @@ router = APIRouter()
 
 _ODDS_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _FC_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_LFA_CACHE: dict[str, tuple[float, list[dict]]] = {}
 CACHE_TTL_SECONDS = 900  # 15-minute cache to protect free quotas
 
 LEAGUE_TO_SPORT_KEY = {
@@ -240,7 +242,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     <h1 id="labTitle">Matrix Lab A — Core Weighbridge</h1>
     <div class="lab-tabs" role="tablist" aria-label="Matrix Lab Instances">
       <button id="tabLabA" type="button" class="lab-tab active" role="tab" aria-selected="true">Matrix Lab A (Primary)</button>
-      <button id="tabLabB" type="button" class="lab-tab" role="tab" aria-selected="false">Matrix Lab B (Charts + Odds B)</button>
+      <button id="tabLabB" type="button" class="lab-tab" role="tab" aria-selected="false">Matrix Lab B (Live-Football + Odds B)</button>
     </div>
   </div>
 
@@ -250,7 +252,8 @@ MATRIX_LAB_HTML = """<!doctype html>
     <label>Min score <input id="minScore" type="number" step="0.1" value="0" style="width:78px" /></label>
     <button id="runBtn" type="button">Run Math</button>
     <button id="fetchFdBtn" type="button" class="success">Fetch football-data.org</button>
-    <button id="fetchFcBtn" type="button" class="success" style="display:none">Fetch Football Charts</button>
+    <button id="fetchLfaBtn" type="button" class="success" style="display:none">Fetch Live-Football API</button>
+    <button id="fetchFcBtn" type="button" class="secondary" style="display:none">Fetch Football Charts</button>
     <button id="downloadFdBtn" type="button" class="secondary">Download FD CSV</button>
     <button id="fetchOddsBtn" type="button" class="accent">Fetch Live Odds</button>
   </div>
@@ -309,6 +312,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     const engineHint = document.getElementById("engineHint");
     const runBtn = document.getElementById("runBtn");
     const fetchFdBtn = document.getElementById("fetchFdBtn");
+    const fetchLfaBtn = document.getElementById("fetchLfaBtn");
     const fetchFcBtn = document.getElementById("fetchFcBtn");
     const downloadFdBtn = document.getElementById("downloadFdBtn");
     const fetchOddsBtn = document.getElementById("fetchOddsBtn");
@@ -483,13 +487,14 @@ MATRIX_LAB_HTML = """<!doctype html>
       tabLabB.setAttribute("aria-selected", String(isB));
 
       labTitle.textContent = isB
-        ? "Matrix Lab B — Football Charts + Odds Key B"
+        ? "Matrix Lab B — Live-Football API + Odds Key B"
         : "Matrix Lab A — Core Weighbridge";
+      fetchLfaBtn.style.display = isB ? "inline-block" : "none";
       fetchFcBtn.style.display = isB ? "inline-block" : "none";
       fetchFdBtn.style.display = isB ? "none" : "inline-block";
       downloadFdBtn.style.display = isB ? "none" : "inline-block";
       engineHint.textContent = isB
-        ? "Lab B: FOOTBALL_CHARTS_API_KEY fixtures + THE_ODDS_API_KEY_B (or fallback THE_ODDS_API_KEY), 15m cache."
+        ? "Lab B: LIVE_FOOTBALL_API_KEY fixtures (fallback Football Charts) + THE_ODDS_API_KEY_B, 15m cache."
         : "Lab A: THE_ODDS_API_KEY + football-data.org (15m cache).";
 
       const st = currentState();
@@ -681,6 +686,19 @@ MATRIX_LAB_HTML = """<!doctype html>
       await analyzeCsvText(csvText, "football-data.org");
     });
 
+    fetchLfaBtn.addEventListener("click", async () => {
+      showError("");
+      setSummary("Fetching matches from Live-Football API...");
+      const res = await fetch("/api/matrix-lab/live-football/csv?days_ahead=2");
+      if (!res.ok) {
+        setSummary("");
+        showError(await res.text());
+        return;
+      }
+      const csvText = await res.text();
+      await analyzeCsvText(csvText, "Live-Football API");
+    });
+
     fetchFcBtn.addEventListener("click", async () => {
       showError("");
       setSummary("Fetching upcoming fixtures from Football Charts...");
@@ -732,6 +750,102 @@ def _fetch_odds_api_json(sport_key: str, api_key: str) -> tuple[int, list[dict] 
         return exc.code, exc.read().decode("utf-8", errors="replace")
 
 
+def _csv_escape(val: object) -> str:
+    s = str(val or "")
+    if any(ch in s for ch in (",", '"', "\n", "\r")):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+def _fetch_live_football_matches_for_date(api_key: str, day_str: str) -> tuple[int, list[dict] | str]:
+    cache_key = f"matches:{day_str}"
+    now = time.time()
+    cached = _LFA_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+        return 200, cached[1]
+
+    qs = urllib.parse.urlencode({"api_key": api_key, "date": day_str, "lang": "en"})
+    url = f"https://live-football-api.com/api/v1/matches?{qs}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        return 400, str(exc)
+
+    if not isinstance(payload, dict) or not payload.get("success"):
+        msg = payload.get("message") if isinstance(payload, dict) else str(payload)
+        return 400, msg or "Live-Football API returned unsuccessful response."
+
+    data = payload.get("data") or {}
+    matches = data.get("matches") if isinstance(data, dict) else []
+    if not isinstance(matches, list):
+        matches = []
+    _LFA_CACHE[cache_key] = (now, matches)
+    return 200, matches
+
+
+@router.get("/api/matrix-lab/live-football/csv")
+def get_live_football_csv(days_ahead: int = Query(default=2, ge=0, le=5)):
+    api_key = (
+        os.getenv("LIVE_FOOTBALL_API_KEY", "").strip()
+        or os.getenv("FOOTBALL_CHARTS_API_KEY", "").strip()
+    )
+    if not api_key:
+        return JSONResponse(
+            {"error": "LIVE_FOOTBALL_API_KEY not set in environment variables."},
+            status_code=400,
+        )
+
+    lines = ["game_date,country,league_name,home_team,away_team,ft_conf"]
+    count = 0
+    seen_ids: set[str] = set()
+    today = date.today()
+
+    for offset in range(days_ahead + 1):
+        day_str = (today + timedelta(days=offset)).isoformat()
+        status_code, result = _fetch_live_football_matches_for_date(api_key, day_str)
+        if status_code != 200 or not isinstance(result, list):
+            if count == 0:
+                return JSONResponse(
+                    {"error": result, "status": status_code, "date": day_str},
+                    status_code=status_code if isinstance(status_code, int) else 400,
+                )
+            continue
+
+        for m in result:
+            mid = str(m.get("id") or "")
+            if mid and mid in seen_ids:
+                continue
+            if mid:
+                seen_ids.add(mid)
+
+            home = (m.get("home") or {}).get("name") or ""
+            away = (m.get("away") or {}).get("name") or ""
+            if not home or not away:
+                continue
+            league = (m.get("league") or {}).get("name") or "Unknown"
+            country = (m.get("league") or {}).get("country") or "World"
+            lines.append(
+                ",".join(
+                    [
+                        _csv_escape(day_str),
+                        _csv_escape(country),
+                        _csv_escape(league),
+                        _csv_escape(home),
+                        _csv_escape(away),
+                        "0",
+                    ]
+                )
+            )
+            count += 1
+
+    csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+    return Response(content=csv_bytes, media_type="text/csv; charset=utf-8", headers={"X-Match-Count": str(count)})
+
+
 def _fetch_football_charts_leagues(api_key: str) -> list[dict]:
     now = time.time()
     cached = _FC_CACHE.get("leagues")
@@ -748,13 +862,6 @@ def _fetch_football_charts_leagues(api_key: str) -> list[dict]:
     leagues = data if isinstance(data, list) else data.get("leagues") or data.get("results") or []
     _FC_CACHE["leagues"] = (now, leagues)
     return leagues
-
-
-def _csv_escape(val: object) -> str:
-    s = str(val or "")
-    if any(ch in s for ch in (",", '"', "\n", "\r")):
-        return '"' + s.replace('"', '""') + '"'
-    return s
 
 
 @router.get("/api/matrix-lab/football-charts/csv")
