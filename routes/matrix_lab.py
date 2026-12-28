@@ -348,6 +348,8 @@ MATRIX_LAB_HTML = """<!doctype html>
     const attachNoteBtn = document.getElementById("attachNoteBtn");
     const clearSessionBtn = document.getElementById("clearSessionBtn");
 
+    const MAX_RENDER_ROWS = 120;
+
     function createLabState(key) {
       return {
         key,
@@ -356,6 +358,7 @@ MATRIX_LAB_HTML = """<!doctype html>
         summaryText: "",
         warningText: "",
         errorText: "",
+        busy: false,
       };
     }
 
@@ -398,6 +401,16 @@ MATRIX_LAB_HTML = """<!doctype html>
       exportHint.textContent = count
         ? `Lab ${activeLab}: ${count} calculated row(s) ready to export as CSV.`
         : `Lab ${activeLab}: run math or fetch fixtures to enable CSV export.`;
+    }
+
+    function setBusy(isBusy) {
+      const st = currentState();
+      st.busy = isBusy;
+      for (const btn of [runBtn, fetchFdBtn, fetchLfaBtn, fetchFcBtn, fetchOddsBtn, applyOddsBtn]) {
+        btn.disabled = isBusy;
+      }
+      tabLabA.disabled = isBusy;
+      tabLabB.disabled = isBusy;
     }
 
     function showError(msg) {
@@ -481,16 +494,26 @@ MATRIX_LAB_HTML = """<!doctype html>
 
     function syncOddsDropdown() {
       const rows = currentState().rows;
-      oddsRowSelect.innerHTML = rows
-        .map((r, i) => `<option value="${i}">${esc(r.fixture)} (${esc(r.league_name)})</option>`)
-        .join("");
+      const cap = Math.min(rows.length, MAX_RENDER_ROWS);
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < cap; i += 1) {
+        const r = rows[i];
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = `${r.fixture} (${r.league_name})`;
+        frag.appendChild(opt);
+      }
+      oddsRowSelect.replaceChildren(frag);
     }
 
     function renderRows() {
       const rows = currentState().rows;
-      rowsBody.innerHTML = rows.map((r, idx) => {
+      const cap = Math.min(rows.length, MAX_RENDER_ROWS);
+      const html = [];
+      for (let idx = 0; idx < cap; idx += 1) {
+        const r = rows[idx];
         const note = findRowNote(r.fixture);
-        return `
+        html.push(`
           <tr>
             <td class="num"><strong>${esc(r.lab_score)}</strong></td>
             <td>${esc(r.fixture)}</td>
@@ -504,8 +527,18 @@ MATRIX_LAB_HTML = """<!doctype html>
             <td>${note ? `<span class="note-pill">${esc(note)}</span>` : `<span class="badge-no">-</span>`}</td>
             <td class="nowrap"><button type="button" class="secondary mini" data-row-idx="${idx}">Search</button></td>
           </tr>
-        `;
-      }).join("");
+        `);
+      }
+      if (rows.length > MAX_RENDER_ROWS) {
+        html.push(`
+          <tr>
+            <td colspan="11" class="hint" style="text-align:center;padding:10px">
+              Showing top ${MAX_RENDER_ROWS} of ${rows.length} rows on mobile for smooth scrolling. Use <strong>Download Lab CSV</strong> to export all ${rows.length} rows.
+            </td>
+          </tr>
+        `);
+      }
+      rowsBody.innerHTML = html.join("");
       syncExportButton();
     }
 
@@ -597,14 +630,26 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
 
     tabLabA.addEventListener("click", () => {
+      if (currentState().busy) return;
       activeLab = "A";
       applyTabChrome();
     });
 
     tabLabB.addEventListener("click", () => {
+      if (currentState().busy) return;
       activeLab = "B";
       applyTabChrome();
     });
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     async function analyzeCsvText(csvText, sourceLabel = "CSV") {
       showError("");
@@ -612,7 +657,7 @@ MATRIX_LAB_HTML = """<!doctype html>
       const minScore = document.getElementById("minScore").value || "0";
 
       const url = `/api/matrix-lab/csv?exclude_africa_sample=${exclude}&min_score=${encodeURIComponent(minScore)}`;
-      const res = await fetch(url, {
+      const res = await fetchWithTimeout(url, {
         method: "POST",
         headers: { "Content-Type": "text/csv; charset=utf-8" },
         body: csvText,
@@ -656,39 +701,49 @@ MATRIX_LAB_HTML = """<!doctype html>
         return;
       }
       showError("");
-      const pool = activeLab === "B" ? "b" : "a";
-      const leagues = [...new Set(st.rows.map((r) => String(r.league_name || "").trim()).filter(Boolean))];
-      const minScoreCutoff = Number(document.getElementById("minScore").value || 0);
-      let matchedCount = 0;
+      setBusy(true);
+      try {
+        const pool = activeLab === "B" ? "b" : "a";
+        const leagues = [...new Set(st.rows.map((r) => String(r.league_name || "").trim()).filter(Boolean))];
+        const minScoreCutoff = Number(document.getElementById("minScore").value || 0);
+        let matchedCount = 0;
 
-      setSummary(`[Lab ${activeLab}] Fetching live odds (${pool.toUpperCase()} key) for ${leagues.length} league(s)...`);
+        for (let i = 0; i < leagues.length; i += 1) {
+          const lg = leagues[i];
+          setSummary(`[Lab ${activeLab}] Fetching live odds (${pool.toUpperCase()} key) ${i + 1}/${leagues.length}: ${lg}...`);
+          let res;
+          try {
+            res = await fetchWithTimeout(`/api/matrix-lab/odds?league=${encodeURIComponent(lg)}&pool=${pool}`, {}, 15000);
+          } catch (_) {
+            continue;
+          }
+          if (!res.ok) continue;
+          const payload = await res.json();
+          const events = payload.events || [];
+          if (!events.length) continue;
 
-      for (const lg of leagues) {
-        const res = await fetch(`/api/matrix-lab/odds?league=${encodeURIComponent(lg)}&pool=${pool}`);
-        if (!res.ok) continue;
-        const payload = await res.json();
-        const events = payload.events || [];
-        if (!events.length) continue;
-
-        for (const row of st.rows) {
-          if (String(row.league_name || "").trim() !== lg) continue;
-          const ev = matchEventToRow(row, events);
-          if (!ev || !(ev.o1 > 1 && ev.ox > 1 && ev.o2 > 1)) continue;
-          const metrics = computeOddsVariance(ev.o1, ev.ox, ev.o2, ev.o25);
-          Object.assign(row, metrics, {
-            ft_pick: metrics.o25_prob !== null
-              ? `O2.5 ~${metrics.o25_prob}% | Var ${metrics.odds_var}`
-              : `Var ${metrics.odds_var} (vig ${metrics.overround_pct}%)`,
-            passes_threshold: Number(metrics.lab_score) >= minScoreCutoff,
-          });
-          matchedCount += 1;
+          for (const row of st.rows) {
+            if (String(row.league_name || "").trim() !== lg) continue;
+            const ev = matchEventToRow(row, events);
+            if (!ev || !(ev.o1 > 1 && ev.ox > 1 && ev.o2 > 1)) continue;
+            const metrics = computeOddsVariance(ev.o1, ev.ox, ev.o2, ev.o25);
+            Object.assign(row, metrics, {
+              ft_pick: metrics.o25_prob !== null
+                ? `O2.5 ~${metrics.o25_prob}% | Var ${metrics.odds_var}`
+                : `Var ${metrics.odds_var} (vig ${metrics.overround_pct}%)`,
+              passes_threshold: Number(metrics.lab_score) >= minScoreCutoff,
+            });
+            matchedCount += 1;
+          }
         }
-      }
 
-      st.rows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
-      syncOddsDropdown();
-      renderRows();
-      setSummary(`[Lab ${activeLab}] Live odds matched: ${matchedCount} / ${st.rows.length} fixtures (re-sorted by variance lab_score).`);
+        st.rows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
+        syncOddsDropdown();
+        renderRows();
+        setSummary(`[Lab ${activeLab}] Live odds matched: ${matchedCount} / ${st.rows.length} fixtures (re-sorted by variance lab_score).`);
+      } finally {
+        setBusy(false);
+      }
     });
 
     applyOddsBtn.addEventListener("click", () => {
@@ -759,8 +814,13 @@ MATRIX_LAB_HTML = """<!doctype html>
     runBtn.addEventListener("click", async () => {
       const file = document.getElementById("csvFile").files[0];
       if (file) {
-        const csvText = await file.text();
-        await analyzeCsvText(csvText, "CSV");
+        setBusy(true);
+        try {
+          const csvText = await file.text();
+          await analyzeCsvText(csvText, "CSV");
+        } finally {
+          setBusy(false);
+        }
         return;
       }
       const st = currentState();
@@ -782,41 +842,65 @@ MATRIX_LAB_HTML = """<!doctype html>
 
     fetchFdBtn.addEventListener("click", async () => {
       showError("");
+      setBusy(true);
       setSummary("Fetching upcoming fixtures from football-data.org...");
-      const res = await fetch("/api/matrix-lab/football-data?days_ahead=2");
-      if (!res.ok) {
+      try {
+        const res = await fetchWithTimeout("/api/matrix-lab/football-data?days_ahead=2", {}, 25000);
+        if (!res.ok) {
+          setSummary("");
+          showError(await res.text());
+          return;
+        }
+        const csvText = await res.text();
+        await analyzeCsvText(csvText, "football-data.org");
+      } catch (err) {
         setSummary("");
-        showError(await res.text());
-        return;
+        showError(`Fetch failed: ${err?.name === "AbortError" ? "Request timed out" : err}`);
+      } finally {
+        setBusy(false);
       }
-      const csvText = await res.text();
-      await analyzeCsvText(csvText, "football-data.org");
     });
 
     fetchLfaBtn.addEventListener("click", async () => {
       showError("");
+      setBusy(true);
       setSummary("Fetching matches from Live-Football API...");
-      const res = await fetch("/api/matrix-lab/live-football/csv?days_ahead=2");
-      if (!res.ok) {
+      try {
+        const res = await fetchWithTimeout("/api/matrix-lab/live-football/csv?days_ahead=1", {}, 30000);
+        if (!res.ok) {
+          setSummary("");
+          showError(await res.text());
+          return;
+        }
+        const csvText = await res.text();
+        await analyzeCsvText(csvText, "Live-Football API");
+      } catch (err) {
         setSummary("");
-        showError(await res.text());
-        return;
+        showError(`Live-Football fetch failed: ${err?.name === "AbortError" ? "Request timed out" : err}`);
+      } finally {
+        setBusy(false);
       }
-      const csvText = await res.text();
-      await analyzeCsvText(csvText, "Live-Football API");
     });
 
     fetchFcBtn.addEventListener("click", async () => {
       showError("");
+      setBusy(true);
       setSummary("Fetching upcoming fixtures from Football Charts...");
-      const res = await fetch("/api/matrix-lab/football-charts/csv?days_ahead=3");
-      if (!res.ok) {
+      try {
+        const res = await fetchWithTimeout("/api/matrix-lab/football-charts/csv?days_ahead=3", {}, 30000);
+        if (!res.ok) {
+          setSummary("");
+          showError(await res.text());
+          return;
+        }
+        const csvText = await res.text();
+        await analyzeCsvText(csvText, "Football Charts");
+      } catch (err) {
         setSummary("");
-        showError(await res.text());
-        return;
+        showError(`Football Charts fetch failed: ${err?.name === "AbortError" ? "Request timed out" : err}`);
+      } finally {
+        setBusy(false);
       }
-      const csvText = await res.text();
-      await analyzeCsvText(csvText, "Football Charts");
     });
 
     downloadFdBtn.addEventListener("click", () => {
@@ -851,7 +935,7 @@ def _fetch_odds_api_json(sport_key: str, api_key: str) -> tuple[int, list[dict] 
     url = f"https://api.the-odds-api.com/v4/sports/{urllib.parse.quote(sport_key)}/odds?{qs}"
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", errors="replace")
@@ -875,7 +959,7 @@ def _fetch_live_football_matches_for_date(api_key: str, day_str: str) -> tuple[i
     url = f"https://live-football-api.com/api/v1/matches?{qs}"
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", errors="replace")
@@ -895,7 +979,7 @@ def _fetch_live_football_matches_for_date(api_key: str, day_str: str) -> tuple[i
 
 
 @router.get("/api/matrix-lab/live-football/csv")
-def get_live_football_csv(days_ahead: int = Query(default=2, ge=0, le=5)):
+def get_live_football_csv(days_ahead: int = Query(default=1, ge=0, le=5)):
     api_key = (
         os.getenv("LIVE_FOOTBALL_API_KEY", "").strip()
         or os.getenv("FOOTBALL_CHARTS_API_KEY", "").strip()
@@ -964,7 +1048,7 @@ def _fetch_football_charts_leagues(api_key: str) -> list[dict]:
         headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     leagues = data if isinstance(data, list) else data.get("leagues") or data.get("results") or []
     _FC_CACHE["leagues"] = (now, leagues)
@@ -991,7 +1075,7 @@ def get_football_charts_csv(days_ahead: int = Query(default=3, ge=1, le=14)):
 
     lines = ["game_date,country,league_name,home_team,away_team,ft_conf"]
     count = 0
-    for lg in leagues[:8]:
+    for lg in leagues[:6]:
         slug = lg.get("slug") or lg.get("code") or lg.get("id")
         if not slug:
             continue
@@ -1010,7 +1094,7 @@ def get_football_charts_csv(days_ahead: int = Query(default=3, ge=1, le=14)):
                 method="GET",
             )
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
             except Exception:
                 continue
