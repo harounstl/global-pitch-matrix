@@ -228,10 +228,19 @@ MATRIX_LAB_HTML = """<!doctype html>
       max-width: 240px;
       white-space: normal;
     }
+    .table-footer {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 12px;
+    }
     @media (max-width: 600px) {
       body { padding: 12px; }
       .bar { flex-direction: column; align-items: stretch; }
       .bar button { width: 100%; }
+      .table-footer button { width: 100%; }
       table { min-width: 820px; font-size: 12px; }
       th, td { padding: 8px 6px; }
     }
@@ -305,6 +314,11 @@ MATRIX_LAB_HTML = """<!doctype html>
     </table>
   </div>
 
+  <div class="table-footer">
+    <div id="exportHint" class="hint" style="margin-top:0">Exports active lab calculated rows (with odds, variance, pass flag, and session notes).</div>
+    <button id="downloadLabCsvBtn" type="button" class="secondary" disabled>Download Lab CSV</button>
+  </div>
+
   <script>
     const tabLabA = document.getElementById("tabLabA");
     const tabLabB = document.getElementById("tabLabB");
@@ -316,6 +330,8 @@ MATRIX_LAB_HTML = """<!doctype html>
     const fetchFcBtn = document.getElementById("fetchFcBtn");
     const downloadFdBtn = document.getElementById("downloadFdBtn");
     const fetchOddsBtn = document.getElementById("fetchOddsBtn");
+    const downloadLabCsvBtn = document.getElementById("downloadLabCsvBtn");
+    const exportHint = document.getElementById("exportHint");
     const applyOddsBtn = document.getElementById("applyOddsBtn");
     const oddsRowSelect = document.getElementById("oddsRowSelect");
     const odd1Input = document.getElementById("odd1Input");
@@ -369,6 +385,19 @@ MATRIX_LAB_HTML = """<!doctype html>
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function csvCell(v) {
+      const s = String(v ?? "");
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    }
+
+    function syncExportButton() {
+      const count = currentState().rows.length;
+      downloadLabCsvBtn.disabled = count === 0;
+      exportHint.textContent = count
+        ? `Lab ${activeLab}: ${count} calculated row(s) ready to export as CSV.`
+        : `Lab ${activeLab}: run math or fetch fixtures to enable CSV export.`;
     }
 
     function showError(msg) {
@@ -477,6 +506,68 @@ MATRIX_LAB_HTML = """<!doctype html>
           </tr>
         `;
       }).join("");
+      syncExportButton();
+    }
+
+    function exportActiveLabCsv() {
+      const rows = currentState().rows;
+      if (!rows.length) {
+        showError("Run Matrix Lab or fetch fixtures first so there is calculated data to export.");
+        return;
+      }
+      const headers = [
+        "lab",
+        "rank",
+        "lab_score",
+        "fixture",
+        "country",
+        "league_name",
+        "matrix_index",
+        "odds_var",
+        "spread_12",
+        "overround_pct",
+        "o25_prob",
+        "prob_1",
+        "prob_x",
+        "prob_2",
+        "ft_pick",
+        "passes_threshold",
+        "session_note",
+      ];
+      const lines = [headers.join(",")];
+      rows.forEach((r, idx) => {
+        const vals = [
+          activeLab,
+          idx + 1,
+          r.lab_score ?? "",
+          r.fixture ?? "",
+          r.country ?? "",
+          r.league_name ?? "",
+          r.matrix_index ?? "",
+          r.odds_var ?? "",
+          r.spread_12 ?? "",
+          r.overround_pct ?? "",
+          r.o25_prob ?? "",
+          r.prob_1 ?? "",
+          r.prob_x ?? "",
+          r.prob_2 ?? "",
+          r.ft_pick ?? "",
+          r.passes_threshold ? "YES" : "no",
+          findRowNote(r.fixture),
+        ];
+        lines.push(vals.map(csvCell).join(","));
+      });
+
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `matrix_lab_${activeLab.toLowerCase()}_${stamp}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     function applyTabChrome() {
@@ -663,14 +754,30 @@ MATRIX_LAB_HTML = """<!doctype html>
       renderRows();
     });
 
+    downloadLabCsvBtn.addEventListener("click", exportActiveLabCsv);
+
     runBtn.addEventListener("click", async () => {
       const file = document.getElementById("csvFile").files[0];
-      if (!file) {
-        showError("Select a CSV file first, or click a Fetch button.");
+      if (file) {
+        const csvText = await file.text();
+        await analyzeCsvText(csvText, "CSV");
         return;
       }
-      const csvText = await file.text();
-      await analyzeCsvText(csvText, "CSV");
+      const st = currentState();
+      if (st.rows.length > 0) {
+        showError("");
+        const minScoreCutoff = Number(document.getElementById("minScore").value || 0);
+        st.rows = st.rows.map((r) => ({
+          ...r,
+          passes_threshold: Number(r.lab_score ?? 0) >= minScoreCutoff,
+        }));
+        st.rows.sort((a, b) => Number(b.lab_score ?? -Infinity) - Number(a.lab_score ?? -Infinity));
+        syncOddsDropdown();
+        renderRows();
+        setSummary(`[Lab ${activeLab}] Re-scored ${st.rows.length} in-memory rows (min score ${minScoreCutoff}, no fetch).`);
+        return;
+      }
+      showError("Select a CSV file first, or click a Fetch button.");
     });
 
     fetchFdBtn.addEventListener("click", async () => {
