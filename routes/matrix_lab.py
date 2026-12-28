@@ -82,10 +82,6 @@ MATRIX_LAB_HTML = """<!doctype html>
       font-weight: 600;
       cursor: pointer;
     }
-    button:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
     button.secondary {
       background: #1e293b;
       border: 1px solid #334155;
@@ -216,7 +212,6 @@ MATRIX_LAB_HTML = """<!doctype html>
     <button id="fetchFdBtn" type="button" class="success">Fetch football-data.org</button>
     <button id="downloadFdBtn" type="button" class="secondary">Download FD CSV</button>
     <button id="fetchOddsBtn" type="button" class="accent">Fetch Live Odds</button>
-    <button id="downloadLabCsvBtn" type="button" class="secondary" disabled>Download Lab CSV</button>
   </div>
 
   <div class="session-box">
@@ -271,7 +266,6 @@ MATRIX_LAB_HTML = """<!doctype html>
     const fetchFdBtn = document.getElementById("fetchFdBtn");
     const downloadFdBtn = document.getElementById("downloadFdBtn");
     const fetchOddsBtn = document.getElementById("fetchOddsBtn");
-    const downloadLabCsvBtn = document.getElementById("downloadLabCsvBtn");
     const applyOddsBtn = document.getElementById("applyOddsBtn");
     const oddsRowSelect = document.getElementById("oddsRowSelect");
     const odd1Input = document.getElementById("odd1Input");
@@ -294,9 +288,9 @@ MATRIX_LAB_HTML = """<!doctype html>
     function normKey(name) {
       return String(name || "")
         .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[\\u0300-\\u036f]/g, "")
         .toLowerCase()
-        .replace(/\b(fc|cf|afc|sc|ac|cd|sd|ud|rc|fk|sk|sv|bv|calcio|club|de|da|do|dos|das)\b/g, " ")
+        .replace(/\\b(fc|cf|afc|sc|ac|cd|sd|ud|rc|fk|sk|sv|bv|calcio|club|de|da|do|dos|das)\\b/g, " ")
         .replace(/[^a-z0-9]+/g, " ")
         .trim();
     }
@@ -307,15 +301,6 @@ MATRIX_LAB_HTML = """<!doctype html>
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
-    }
-
-    function csvCell(v) {
-      const s = String(v ?? "");
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    }
-
-    function syncExportButton() {
-      downloadLabCsvBtn.disabled = latestRows.length === 0;
     }
 
     function showError(msg) {
@@ -401,65 +386,6 @@ MATRIX_LAB_HTML = """<!doctype html>
           </tr>
         `;
       }).join("");
-      syncExportButton();
-    }
-
-    function exportLatestRowsCsv() {
-      if (!latestRows.length) {
-        showError("Run Matrix Lab or fetch live odds first so there is data to export.");
-        return;
-      }
-      const headers = [
-        "rank",
-        "lab_score",
-        "fixture",
-        "country",
-        "league_name",
-        "matrix_index",
-        "odds_var",
-        "spread_12",
-        "overround_pct",
-        "o25_prob",
-        "prob_1",
-        "prob_x",
-        "prob_2",
-        "ft_pick",
-        "passes_threshold",
-        "session_note",
-      ];
-      const lines = [headers.join(",")];
-      latestRows.forEach((r, idx) => {
-        const vals = [
-          idx + 1,
-          r.lab_score ?? "",
-          r.fixture ?? "",
-          r.country ?? "",
-          r.league_name ?? "",
-          r.matrix_index ?? "",
-          r.odds_var ?? "",
-          r.spread_12 ?? "",
-          r.overround_pct ?? "",
-          r.o25_prob ?? "",
-          r.prob_1 ?? "",
-          r.prob_x ?? "",
-          r.prob_2 ?? "",
-          r.ft_pick ?? "",
-          r.passes_threshold ? "YES" : "no",
-          findRowNote(r.fixture),
-        ];
-        lines.push(vals.map(csvCell).join(","));
-      });
-
-      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-      const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `matrix_lab_scored_${stamp}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     async function analyzeCsvText(csvText) {
@@ -605,8 +531,6 @@ MATRIX_LAB_HTML = """<!doctype html>
       renderRows();
     });
 
-    downloadLabCsvBtn.addEventListener("click", exportLatestRowsCsv);
-
     runBtn.addEventListener("click", async () => {
       const file = document.getElementById("csvFile").files[0];
       if (!file) {
@@ -633,8 +557,6 @@ MATRIX_LAB_HTML = """<!doctype html>
     downloadFdBtn.addEventListener("click", () => {
       window.open("/api/matrix-lab/football-data?days_ahead=2&download=true", "_blank", "noopener");
     });
-
-    syncExportButton();
   </script>
 </body>
 </html>
