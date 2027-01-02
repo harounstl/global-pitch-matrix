@@ -5,7 +5,12 @@ import io
 import math
 from dataclasses import dataclass
 
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse
+
 from filters import is_restricted_fixture
+
+router = APIRouter(tags=["matrix-lab"])
 
 REQUIRED_COLUMNS = [
     "game_id",
@@ -68,15 +73,25 @@ def poisson_over_prob(lam: float, line: float) -> float:
     """Probability (0-100) of scoring strictly more than `line` goals under Poisson(lam)."""
     lam_safe = max(0.05, float(lam))
     k_max = max(0, int(math.floor(line)))
-    cdf = sum((lam_safe ** k) * math.exp(-lam_safe) / math.factorial(k) for k in range(k_max + 1))
+    cdf = sum(
+        (lam_safe ** k) * math.exp(-lam_safe) / math.factorial(k)
+        for k in range(k_max + 1)
+    )
     return round(max(1.0, min(99.0, (1.0 - cdf) * 100.0)), 1)
 
 
-def estimate_goals_from_probs(p1: float, px: float, p2: float, matrix_idx: float = 0.0) -> tuple[float, float, float]:
+def estimate_goals_from_probs(
+    p1: float, px: float, p2: float, matrix_idx: float = 0.0
+) -> tuple[float, float, float]:
     """Derives expected total goals (lambda) and Poisson O1.5 / O2.5 probabilities."""
     spread = abs(p1 - p2) / 100.0
     draw_factor = max(0.0, 1.0 - (px / 100.0) * 2.2)
-    lam = 2.05 + (spread * 0.85) + (draw_factor * 0.45) + max(-0.35, min(0.55, matrix_idx * 0.03))
+    lam = (
+        2.05
+        + (spread * 0.85)
+        + (draw_factor * 0.45)
+        + max(-0.35, min(0.55, matrix_idx * 0.03))
+    )
     lam = round(max(1.2, min(4.2, lam)), 2)
     return lam, poisson_over_prob(lam, 1.5), poisson_over_prob(lam, 2.5)
 
@@ -140,7 +155,9 @@ def analyze_csv_bytes(csv_bytes: bytes, weights: LabWeights | None = None) -> di
             passes_threshold = False
             ft_pick = "Pending Odds (0 / 0 / 0)"
         else:
-            lam_est, o15_prob, o25_prob = estimate_goals_from_probs(p1, px, p2, matrix_idx)
+            lam_est, o15_prob, o25_prob = estimate_goals_from_probs(
+                p1, px, p2, matrix_idx
+            )
             goals_band, goals_pass = classify_goals_band(
                 o15_prob=o15_prob,
                 o25_prob=o25_prob,
@@ -208,3 +225,90 @@ def analyze_csv_bytes(csv_bytes: bytes, weights: LabWeights | None = None) -> di
         "qualified_count": len(qualified),
         "rows": rows,
     }
+
+
+@router.post("/api/matrix-lab/analyze")
+async def api_matrix_lab_analyze(
+    file: UploadFile = File(...),
+    min_score: float = Form(0.0),
+    min_o15_prob: float = Form(70.0),
+    min_o25_prob: float = Form(55.0),
+):
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded CSV is empty")
+    weights = LabWeights(
+        min_score=min_score,
+        min_o15_prob=min_o15_prob,
+        min_o25_prob=min_o25_prob,
+    )
+    return analyze_csv_bytes(raw_bytes, weights=weights)
+
+
+@router.get("/matrix-lab", response_class=HTMLResponse)
+def matrix_lab_page():
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Matrix Lab — Multi-Source Weighbridge</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:24px}
+  .wrap{max-width:1100px;margin:0 auto}
+  .panel{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:18px;margin-bottom:18px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:8px 10px;border-bottom:1px solid #1f2937;text-align:left}
+  th{color:#94a3b8;font-weight:600}
+  button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:9px 14px;cursor:pointer;font-weight:600}
+  input{background:#0b1120;color:#fff;border:1px solid #334155;border-radius:6px;padding:7px 10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="panel">
+    <h1>Matrix Lab — CSV Weighbridge</h1>
+    <form id="labForm">
+      <input type="file" id="csvFile" accept=".csv" required>
+      <label>Min Score <input type="number" step="0.5" id="minScore" value="0"></label>
+      <label>Min O1.5% <input type="number" step="1" id="minO15" value="70"></label>
+      <label>Min O2.5% <input type="number" step="1" id="minO25" value="55"></label>
+      <button type="submit">Run Math</button>
+    </form>
+    <div id="summary" style="margin-top:12px;color:#94a3b8"></div>
+  </div>
+  <div class="panel">
+    <table>
+      <thead>
+        <tr><th>Fixture</th><th>Country</th><th>League</th><th>Band</th><th>Proj Goals</th><th>FT Pick</th><th>Score</th><th>Pass</th></tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+document.getElementById("labForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = document.getElementById("csvFile").files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append("file", f);
+  fd.append("min_score", document.getElementById("minScore").value);
+  fd.append("min_o15_prob", document.getElementById("minO15").value);
+  fd.append("min_o25_prob", document.getElementById("minO25").value);
+  const res = await fetch("/api/matrix-lab/analyze", { method: "POST", body: fd });
+  const data = await res.json();
+  document.getElementById("summary").textContent =
+    `Parsed: ${data.total_parsed} | Evaluated: ${data.evaluated} | Qualified: ${data.qualified_count} | Skipped: ${data.skipped_by_region}`;
+  const tbody = document.getElementById("tbody");
+  tbody.innerHTML = (data.rows || []).map(r => `
+    <tr>
+      <td>${r.fixture}</td><td>${r.country}</td><td>${r.league_name}</td>
+      <td>${r.goals_band}</td><td>${r.proj_goals}</td><td>${r.ft_pick}</td>
+      <td>${r.lab_score}</td><td>${r.passes_threshold ? "YES" : "NO"}</td>
+    </tr>
+  `).join("");
+});
+</script>
+</body>
+</html>"""
