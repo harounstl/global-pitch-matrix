@@ -456,6 +456,7 @@ MATRIX_LAB_HTML = """<!doctype html>
   <div class="bar">
     <input id="csvFile" type="file" accept=".csv,text/csv" />
     <label><input id="excludeRegion" type="checkbox" checked /> Exclude Ivory-Coast</label>
+    <label><input id="matchedOnly" type="checkbox" /> Matched only</label>
     <label>Min score <input id="minScore" type="number" step="0.1" value="0" style="width:78px" /></label>
     <button id="runBtn" type="button">Run Math</button>
     <button id="fetchFdBtn" type="button" class="success">Fetch football-data.org</button>
@@ -463,6 +464,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     <button id="fetchFcBtn" type="button" class="secondary" style="display:none">Fetch Football Charts</button>
     <button id="downloadFdBtn" type="button" class="secondary">Download FD CSV</button>
     <button id="fetchOddsBtn" type="button" class="accent">Fetch Live Odds</button>
+    <button id="exportCsvBtn" type="button" class="secondary">Export CSV</button>
   </div>
 
   <div class="session-box">
@@ -517,12 +519,14 @@ MATRIX_LAB_HTML = """<!doctype html>
     const tabLabB = document.getElementById("tabLabB");
     const labTitle = document.getElementById("labTitle");
     const engineHint = document.getElementById("engineHint");
+    const matchedOnlyEl = document.getElementById("matchedOnly");
     const runBtn = document.getElementById("runBtn");
     const fetchFdBtn = document.getElementById("fetchFdBtn");
     const fetchLfaBtn = document.getElementById("fetchLfaBtn");
     const fetchFcBtn = document.getElementById("fetchFcBtn");
     const downloadFdBtn = document.getElementById("downloadFdBtn");
     const fetchOddsBtn = document.getElementById("fetchOddsBtn");
+    const exportCsvBtn = document.getElementById("exportCsvBtn");
     const applyOddsBtn = document.getElementById("applyOddsBtn");
     const oddsRowSelect = document.getElementById("oddsRowSelect");
     const odd1Input = document.getElementById("odd1Input");
@@ -565,7 +569,7 @@ MATRIX_LAB_HTML = """<!doctype html>
         .normalize("NFD")
         .replace(/[\\u0300-\\u036f]/g, "")
         .toLowerCase()
-        .replace(/\\b(fc|cf|afc|sc|ac|cd|sd|ud|rc|fk|sk|sv|bv|calcio|club|de|da|do|dos|das)\\b/g, " ")
+        .replace(/\\b(fc|cf|afc|sc|ac|cd|sd|ud|rc|fk|sk|sv|bv|calcio|club|de|da|do|dos|das|utd|united|city|town|rovers|albion|athletic|ath|sporting|olympique|st|saint|inter|real|atletico|vitoria)\\b/g, " ")
         .replace(/[^a-z0-9]+/g, " ")
         .trim();
     }
@@ -576,6 +580,17 @@ MATRIX_LAB_HTML = """<!doctype html>
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function isRowMatched(r) {
+      const totalProb = Number(r.prob_1 || 0) + Number(r.prob_x || 0) + Number(r.prob_2 || 0);
+      return Number(r.lab_score || 0) > 0 && totalProb > 0;
+    }
+
+    function visibleRows() {
+      const rows = currentState().rows;
+      if (!matchedOnlyEl.checked) return rows;
+      return rows.filter(isRowMatched);
     }
 
     function showError(msg) {
@@ -665,8 +680,9 @@ MATRIX_LAB_HTML = """<!doctype html>
     }
 
     function renderRows() {
-      const rows = currentState().rows;
-      rowsBody.innerHTML = rows.map((r, idx) => {
+      const rows = visibleRows();
+      rowsBody.innerHTML = rows.map((r) => {
+        const idx = currentState().rows.indexOf(r);
         const note = findRowNote(r.fixture);
         return `
           <tr>
@@ -685,6 +701,40 @@ MATRIX_LAB_HTML = """<!doctype html>
         `;
       }).join("");
     }
+
+    function csvCell(v) {
+      const s = String(v ?? "");
+      return /[",\\n\\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    }
+
+    exportCsvBtn.addEventListener("click", () => {
+      const rows = visibleRows();
+      if (!rows.length) {
+        showError("No rows to export.");
+        return;
+      }
+      const headers = [
+        "lab_score", "fixture", "country", "league_name", "matrix_index",
+        "odds_var", "prob_1", "prob_x", "prob_2", "ft_pick", "passes_threshold", "session_note"
+      ];
+      const lines = [headers.join(",")];
+      for (const r of rows) {
+        lines.push([
+          r.lab_score, r.fixture, r.country, r.league_name, r.matrix_index,
+          r.odds_var ?? "", r.prob_1, r.prob_x, r.prob_2, r.ft_pick,
+          r.passes_threshold ? "YES" : "no", findRowNote(r.fixture)
+        ].map(csvCell).join(","));
+      }
+      const blob = new Blob([lines.join("\\n") + "\\n"], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `matrix_${activeLab.toLowerCase()}_export.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    matchedOnlyEl.addEventListener("change", renderRows);
 
     function applyTabChrome() {
       const isB = activeLab === "B";
@@ -964,11 +1014,13 @@ def _csv_escape(val: object) -> str:
     return s
 
 
-def _fetch_live_football_matches_for_date(api_key: str, day_str: str) -> tuple[int, list[dict] | str]:
+def _fetch_live_football_matches_for_date(
+    api_key: str, day_str: str, refresh: bool = False
+) -> tuple[int, list[dict] | str]:
     cache_key = f"matches:{day_str}"
     now = time.time()
     cached = _LFA_CACHE.get(cache_key)
-    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+    if not refresh and cached and (now - cached[0]) < CACHE_TTL_SECONDS:
         return 200, cached[1]
 
     qs = urllib.parse.urlencode({"api_key": api_key, "date": day_str, "lang": "en"})
@@ -995,7 +1047,10 @@ def _fetch_live_football_matches_for_date(api_key: str, day_str: str) -> tuple[i
 
 
 @router.get("/api/matrix-lab/live-football/csv")
-def get_live_football_csv(days_ahead: int = Query(default=2, ge=0, le=5)):
+def get_live_football_csv(
+    days_ahead: int = Query(default=2, ge=0, le=5),
+    refresh: bool = Query(default=False),
+):
     api_key = (
         os.getenv("LIVE_FOOTBALL_API_KEY", "").strip()
         or os.getenv("FOOTBALL_CHARTS_API_KEY", "").strip()
@@ -1013,7 +1068,7 @@ def get_live_football_csv(days_ahead: int = Query(default=2, ge=0, le=5)):
 
     for offset in range(days_ahead + 1):
         day_str = (today + timedelta(days=offset)).isoformat()
-        status_code, result = _fetch_live_football_matches_for_date(api_key, day_str)
+        status_code, result = _fetch_live_football_matches_for_date(api_key, day_str, refresh=refresh)
         if status_code != 200 or not isinstance(result, list):
             if count == 0:
                 return JSONResponse(
@@ -1149,7 +1204,11 @@ def get_football_charts_csv(days_ahead: int = Query(default=3, ge=1, le=14)):
 
 
 @router.get("/api/matrix-lab/odds")
-def get_live_odds(league: str = Query(...), pool: str = Query(default="a")):
+def get_live_odds(
+    league: str = Query(...),
+    pool: str = Query(default="a"),
+    refresh: bool = Query(default=False),
+):
     api_key = _resolve_odds_api_key(pool)
     if not api_key:
         return JSONResponse(
@@ -1163,7 +1222,7 @@ def get_live_odds(league: str = Query(...), pool: str = Query(default="a")):
     now = time.time()
 
     cached = _ODDS_CACHE.get(cache_key)
-    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+    if not refresh and cached and (now - cached[0]) < CACHE_TTL_SECONDS:
         return {"cached": True, "pool": pool, "sport_key": sport_key, "events": cached[1]}
 
     status_code, payload = _fetch_odds_api_json(sport_key, api_key)
