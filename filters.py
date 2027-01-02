@@ -22,26 +22,12 @@ BLOCKED_COUNTRIES = {
 }
 
 WOMEN_KEYWORDS = (
-    "women",
-    "woman",
-    "female",
-    "ladies",
-    "wnba",
-    "wbla",
-    "femenina",
-    "femenino",
-    "femminile",
-    "féminin",
-    "feminino",
-    "femmes",
-    "frauen",
-    "dames",
-    "kadinlar",
-    "kadınlar",
+    "women", "woman", "female", "ladies", "wnba", "wbla",
+    "femenina", "femenino", "femminile", "féminin", "feminino",
+    "femmes", "frauen", "dames", "kadinlar", "kadınlar",
 )
 
 WOMEN_LEAGUE_IDS: set[int] = set()
-
 _WOMEN_TAG_RE = re.compile(r"(\s|\(|\[|/|-)(w|w\.)(\s|\)|\]|/|-|$)")
 
 
@@ -57,23 +43,10 @@ def is_women_fixture(
 ) -> bool:
     if league_id is not None and int(league_id) in WOMEN_LEAGUE_IDS:
         return True
-
-    league_norm = f" {(league_name or '').strip().lower()} "
-    home_norm = f" {(home_team or '').strip().lower()} "
-    away_norm = f" {(away_team or '').strip().lower()} "
-    combined = f"{league_norm} {home_norm} {away_norm}"
-
+    combined = f" {(league_name or '').strip().lower()}  {(home_team or '').strip().lower()}  {(away_team or '').strip().lower()} "
     if any(kw in combined for kw in WOMEN_KEYWORDS):
         return True
-
-    if _WOMEN_TAG_RE.search(league_norm):
-        return True
-    if _WOMEN_TAG_RE.search(home_norm):
-        return True
-    if _WOMEN_TAG_RE.search(away_norm):
-        return True
-
-    return False
+    return bool(_WOMEN_TAG_RE.search(combined))
 
 
 def is_restricted_fixture(
