@@ -24,6 +24,20 @@ REQUIRED_COLUMNS = [
     "status_short",
 ]
 
+EXCLUDED_LEAGUE_KEYWORDS = (
+    "u17",
+    "u18",
+    "u19",
+    "u20",
+    "u21",
+    "u23",
+    "youth",
+    "reserve",
+    "reserves",
+    "friendly",
+    "friendlies",
+)
+
 
 @dataclass
 class LabWeights:
@@ -43,6 +57,11 @@ def _to_float(value: str | None, default: float = 0.0) -> float:
         return float(value)
     except ValueError:
         return default
+
+
+def _is_excluded_youth_or_friendly(league_name: str, home_team: str, away_team: str) -> bool:
+    combined = f"{league_name} {home_team} {away_team}".lower()
+    return any(kw in combined for kw in EXCLUDED_LEAGUE_KEYWORDS)
 
 
 def poisson_over_prob(lam: float, line: float) -> float:
@@ -96,7 +115,11 @@ def analyze_csv_bytes(csv_bytes: bytes, weights: LabWeights | None = None) -> di
         away_team = (raw.get("away_team") or "").strip()
         league_name = (raw.get("league_name") or "").strip()
 
-        if country.lower() in excluded or is_restricted_fixture(country, league_name, home_team, away_team):
+        if (
+            country.lower() in excluded
+            or is_restricted_fixture(country, league_name, home_team, away_team)
+            or _is_excluded_youth_or_friendly(league_name, home_team, away_team)
+        ):
             skipped_countries += 1
             continue
 
@@ -107,33 +130,43 @@ def analyze_csv_bytes(csv_bytes: bytes, weights: LabWeights | None = None) -> di
         ft_conf = _to_float(raw.get("ft_conf"))
         ft_conf_values.append(ft_conf)
 
-        lam_est, o15_prob, o25_prob = estimate_goals_from_probs(p1, px, p2, matrix_idx)
-        goals_band, goals_pass = classify_goals_band(
-            o15_prob=o15_prob,
-            o25_prob=o25_prob,
-            min_o15_prob=cfg.min_o15_prob,
-            min_o25_prob=cfg.min_o25_prob,
-        )
-
-        decisive_spread = abs(p1 - p2)
-        base_score = (
-            (matrix_idx * cfg.matrix_weight)
-            + (decisive_spread * cfg.spread_weight)
-            - (px * cfg.draw_penalty)
-        )
-        goals_bonus = (o25_prob * 0.08) + (o15_prob * 0.04)
-        lab_score = round(base_score + goals_bonus, 2)
-
-        passes_threshold = (lab_score >= cfg.min_score) and goals_pass
-        ft_pick = (
-            f"O2.5 ~{o25_prob:.1f}% | O1.5 ~{o15_prob:.1f}%"
-            if goals_band == "O2.5 STRONG"
-            else (
-                f"O1.5-O2.5 Lean (~{o15_prob:.1f}% / ~{o25_prob:.1f}%)"
-                if goals_pass
-                else f"Skip (O1.5 ~{o15_prob:.1f}%, O2.5 ~{o25_prob:.1f}%)"
+        has_odds = (p1 + px + p2) > 0.0
+        if not has_odds:
+            lam_est = 0.0
+            o15_prob = 0.0
+            o25_prob = 0.0
+            goals_band = "PENDING ODDS"
+            lab_score = 0.0
+            passes_threshold = False
+            ft_pick = "Pending Odds (0 / 0 / 0)"
+        else:
+            lam_est, o15_prob, o25_prob = estimate_goals_from_probs(p1, px, p2, matrix_idx)
+            goals_band, goals_pass = classify_goals_band(
+                o15_prob=o15_prob,
+                o25_prob=o25_prob,
+                min_o15_prob=cfg.min_o15_prob,
+                min_o25_prob=cfg.min_o25_prob,
             )
-        )
+
+            decisive_spread = abs(p1 - p2)
+            base_score = (
+                (matrix_idx * cfg.matrix_weight)
+                + (decisive_spread * cfg.spread_weight)
+                - (px * cfg.draw_penalty)
+            )
+            goals_bonus = (o25_prob * 0.08) + (o15_prob * 0.04)
+            lab_score = round(base_score + goals_bonus, 2)
+
+            passes_threshold = (lab_score >= cfg.min_score) and goals_pass
+            ft_pick = (
+                f"O2.5 ~{o25_prob:.1f}% | O1.5 ~{o15_prob:.1f}%"
+                if goals_band == "O2.5 STRONG"
+                else (
+                    f"O1.5-O2.5 Lean (~{o15_prob:.1f}% / ~{o25_prob:.1f}%)"
+                    if goals_pass
+                    else f"Skip (O1.5 ~{o15_prob:.1f}%, O2.5 ~{o25_prob:.1f}%)"
+                )
+            )
 
         rows.append(
             {
@@ -159,7 +192,7 @@ def analyze_csv_bytes(csv_bytes: bytes, weights: LabWeights | None = None) -> di
             }
         )
 
-    rows.sort(key=lambda r: r["lab_score"], reverse=True)
+    rows.sort(key=lambda r: (r["passes_threshold"], r["lab_score"]), reverse=True)
     qualified = [r for r in rows if r["passes_threshold"]]
     non_zero_conf = [v for v in ft_conf_values if v > 0]
     flat_confidence_warning = (
