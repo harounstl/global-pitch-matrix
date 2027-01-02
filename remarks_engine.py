@@ -2,13 +2,14 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 
-# Default 0 so stale BLOCKED cache entries don't freeze predictions after redeploy
 CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "0"))
 
-# Permissive Over 2.5 FT matrix defaults so baseline/prematch slates stay active
-MIN_FT_OVER25_PROJ = float(os.getenv("MIN_FT_OVER25_PROJ", "1.80"))
-MIN_FT_OVER25_CONF = float(os.getenv("MIN_FT_OVER25_CONF", "45.0"))
-MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-2.00"))
+# Over 1.5 to Over 2.5 goals matrix defaults
+MIN_FT_OVER25_PROJ = float(os.getenv("MIN_FT_OVER25_PROJ", "2.60"))
+MIN_FT_OVER15_PROJ = float(os.getenv("MIN_FT_OVER15_PROJ", "2.05"))
+MIN_FT_OVER25_CONF = float(os.getenv("MIN_FT_OVER25_CONF", "55.0"))
+MIN_FT_OVER15_CONF = float(os.getenv("MIN_FT_OVER15_CONF", "70.0"))
+MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-0.45"))
 
 
 def _now_utc() -> datetime:
@@ -125,15 +126,15 @@ def evaluate_fixture_gate(
     allow_api_lookup: bool = False,
 ) -> dict:
     """
-    Football Over 2.5 FT Matrix Gate with prematch-friendly defaults.
-    Never blocks fixtures solely for missing Last-3 FT history.
+    Goals Matrix Gate supporting Over 2.5 FT and Over 1.5-2.5 Lean bands.
     """
     idx = float(row.get("matrix_index") or 0.0)
     p1 = float(row.get("prob_1") or 40.0)
     px = float(row.get("prob_x") or 25.0)
     p2 = float(row.get("prob_2") or 40.0)
     ft_total_proj = float(row.get("ft_total_proj") or 0.0)
-    ft_conf = float(row.get("ft_conf") or 0.0)
+    o15_prob = float(row.get("o15_prob") or 0.0)
+    o25_prob = float(row.get("o25_prob") or row.get("ft_conf") or 0.0)
     ft_line = float(row.get("ft_line") or 2.5)
 
     favor_home = p1 >= p2
@@ -142,38 +143,46 @@ def evaluate_fixture_gate(
     h_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), False)
     a_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), False)
 
-    reasons = []
-    blocked = False
-
-    if ft_total_proj < MIN_FT_OVER25_PROJ:
-        blocked = True
-        reasons.append(f"ft_proj_low({ft_total_proj:.2f}<{MIN_FT_OVER25_PROJ:.2f})")
-
-    if ft_conf < MIN_FT_OVER25_CONF:
-        blocked = True
-        reasons.append(f"ft_conf_low({ft_conf:.1f}%<{MIN_FT_OVER25_CONF:.1f}%)")
-
     l3_tag = "L3_NONE"
+    l3_pace_ok = True
     if h_l3 and a_l3 and h_l3.get("n", 0) > 0 and a_l3.get("n", 0) > 0:
         combined_l3_pace = round((h_l3["avg_total"] + a_l3["avg_total"]) / 2.0, 2)
         l3_gap = round(combined_l3_pace - ft_line, 2)
         l3_tag = f"L3_PACE({combined_l3_pace:.2f},gap={l3_gap:+.2f})"
         if l3_gap <= MIN_LAST3_GAP_MARGIN:
-            blocked = True
+            l3_pace_ok = False
+
+    reasons = []
+    if ft_total_proj >= MIN_FT_OVER25_PROJ and o25_prob >= MIN_FT_OVER25_CONF and l3_pace_ok:
+        tier = "OVER25_MATRIX"
+        blocked = False
+        reasons.append("passed_over25_gate")
+    elif ft_total_proj >= MIN_FT_OVER15_PROJ and o15_prob >= MIN_FT_OVER15_CONF:
+        tier = "OVER15_LEAN"
+        blocked = False
+        reasons.append("passed_over15_lean_gate")
+    else:
+        tier = "SKIP_MATRIX"
+        blocked = True
+        if ft_total_proj < MIN_FT_OVER15_PROJ:
+            reasons.append(f"ft_proj_low({ft_total_proj:.2f}<{MIN_FT_OVER15_PROJ:.2f})")
+        if o15_prob < MIN_FT_OVER15_CONF and o25_prob < MIN_FT_OVER25_CONF:
+            reasons.append(f"goals_prob_low(O1.5:{o15_prob:.1f}%,O2.5:{o25_prob:.1f}%)")
+        if not l3_pace_ok:
             reasons.append("last3_pace_low")
 
     decision = "BLOCKED" if blocked else "KEEP"
-    tier = "OVER25_MATRIX" if not blocked else "SKIP_MATRIX"
-    reason_str = ",".join(reasons) if reasons else "passed_over25_gate"
+    reason_str = ",".join(reasons)
     remark = (
         f"{decision}[{tier}/{side_label}] | IDX {idx:+.2f} | "
         f"1:{p1:.0f}% X:{px:.0f}% 2:{p2:.0f}% | "
-        f"PROJ_FT:{ft_total_proj:.2f} (O2.5 {ft_conf:.1f}%) | "
+        f"PROJ_FT:{ft_total_proj:.2f} (O1.5 {o15_prob:.1f}%, O2.5 {o25_prob:.1f}%) | "
         f"{l3_tag} | {reason_str}"
     )
     return {
         "blocked": blocked,
         "decision": decision,
+        "tier": tier,
         "direct_win_side": "1" if favor_home else "2",
         "remarks": remark,
     }
