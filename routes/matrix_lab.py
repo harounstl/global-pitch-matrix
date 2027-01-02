@@ -63,13 +63,70 @@ EXCLUDED_LEAGUE_KEYWORDS = (
 
 LEAGUE_TO_SPORT_KEY = {
     "premier league": "soccer_epl",
+    "premier": "soccer_epl",
+    "epl": "soccer_epl",
     "championship": "soccer_efl_champ",
+    "efl championship": "soccer_efl_champ",
     "primeira liga": "soccer_portugal_primeira_liga",
+    "liga portugal": "soccer_portugal_primeira_liga",
+    "liga portugal 2": "soccer_portugal_primeira_liga",
     "serie a": "soccer_italy_serie_a",
+    "serie b": "soccer_italy_serie_b",
     "la liga": "soccer_spain_la_liga",
+    "laliga": "soccer_spain_la_liga",
+    "primera division": "soccer_spain_la_liga",
+    "segunda division": "soccer_spain_segunda_division",
     "bundesliga": "soccer_germany_bundesliga",
     "ligue 1": "soccer_france_ligue_one",
+    "ligue 2": "soccer_france_ligue_two",
+    "eredivisie": "soccer_netherlands_eredivisie",
+    "premiership": "soccer_spl",
+    "scottish premiership": "soccer_spl",
+    "super lig": "soccer_turkey_super_league",
+    "super cup": "soccer_turkey_super_league",
 }
+
+COUNTRY_LEAGUE_TO_SPORT_KEY = {
+    ("england", "premier league"): "soccer_epl",
+    ("england", "premier"): "soccer_epl",
+    ("england", "championship"): "soccer_efl_champ",
+    ("italy", "serie a"): "soccer_italy_serie_a",
+    ("italy", "serie b"): "soccer_italy_serie_b",
+    ("spain", "la liga"): "soccer_spain_la_liga",
+    ("spain", "laliga"): "soccer_spain_la_liga",
+    ("spain", "primera division"): "soccer_spain_la_liga",
+    ("spain", "segunda division"): "soccer_spain_segunda_division",
+    ("france", "ligue 1"): "soccer_france_ligue_one",
+    ("france", "ligue 2"): "soccer_france_ligue_two",
+    ("germany", "bundesliga"): "soccer_germany_bundesliga",
+    ("portugal", "primeira liga"): "soccer_portugal_primeira_liga",
+    ("portugal", "premier league"): "soccer_portugal_primeira_liga",
+    ("portugal", "liga portugal 2"): "soccer_portugal_primeira_liga",
+    ("netherlands", "eredivisie"): "soccer_netherlands_eredivisie",
+    ("scotland", "premiership"): "soccer_spl",
+    ("turkey", "super lig"): "soccer_turkey_super_league",
+}
+
+UNSUPPORTED_LEAGUE_MARKERS = (
+    "serie c",
+    "eccellenza",
+    "non league",
+    "national league",
+    "rfef",
+    "tercera",
+    "autonomicas",
+    "premier intermediate",
+    "division 1",
+    "2. division",
+    "beker",
+    "paranaense",
+    "pernambucano",
+    "cearense",
+    "goiano",
+    "mineiro",
+    "emir cup",
+    "tt premier",
+)
 
 
 @dataclass
@@ -457,6 +514,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     <input id="csvFile" type="file" accept=".csv,text/csv" />
     <label><input id="excludeRegion" type="checkbox" checked /> Exclude Ivory-Coast</label>
     <label><input id="matchedOnly" type="checkbox" /> Matched only</label>
+    <label><input id="bypassCache" type="checkbox" /> Force refresh</label>
     <label>Min score <input id="minScore" type="number" step="0.1" value="0" style="width:78px" /></label>
     <button id="runBtn" type="button">Run Math</button>
     <button id="fetchFdBtn" type="button" class="success">Fetch football-data.org</button>
@@ -520,6 +578,7 @@ MATRIX_LAB_HTML = """<!doctype html>
     const labTitle = document.getElementById("labTitle");
     const engineHint = document.getElementById("engineHint");
     const matchedOnlyEl = document.getElementById("matchedOnly");
+    const bypassCacheEl = document.getElementById("bypassCache");
     const runBtn = document.getElementById("runBtn");
     const fetchFdBtn = document.getElementById("fetchFdBtn");
     const fetchLfaBtn = document.getElementById("fetchLfaBtn");
@@ -643,6 +702,18 @@ MATRIX_LAB_HTML = """<!doctype html>
       return notes.join(" | ");
     }
 
+    function poissonOverProb(lam, line) {
+      const lamSafe = Math.max(0.05, Number(lam));
+      const kMax = Math.max(0, Math.floor(line));
+      let term = Math.exp(-lamSafe);
+      let cdf = term;
+      for (let k = 1; k <= kMax; k += 1) {
+        term = (term * lamSafe) / k;
+        cdf += term;
+      }
+      return Math.round(Math.max(1.0, Math.min(99.0, (1.0 - cdf) * 100.0)) * 10) / 10;
+    }
+
     function computeOddsVariance(o1, ox, o2, o25 = null) {
       const r1 = 1 / o1, rx = 1 / ox, r2 = 1 / o2;
       const sum = r1 + rx + r2;
@@ -654,6 +725,12 @@ MATRIX_LAB_HTML = """<!doctype html>
       const matrixIndex = Number(((fav - px) * 10).toFixed(2));
       const o25Prob = o25 && o25 > 1 ? Number(((1 / o25) * 100).toFixed(1)) : null;
       const overroundPct = Number(((sum - 1) * 100).toFixed(2));
+
+      const drawFactor = Math.max(0.0, 1.0 - px * 2.2);
+      const lam = Math.max(1.2, Math.min(4.2, 2.05 + (spread12 / 100) * 0.85 + drawFactor * 0.45 + Math.max(-0.35, Math.min(0.55, matrixIndex * 0.03))));
+      const o15Prob = poissonOverProb(lam, 1.5);
+      const estO25Prob = o25Prob ?? poissonOverProb(lam, 2.5);
+      const goalsGate = estO25Prob >= 55.0 || (estO25Prob >= 50.0 && o15Prob >= 70.0) || o15Prob >= 70.0;
 
       const goalScreen = Number(
         (variance * 100 + (35 - px * 100) * 0.15 + (o25Prob ? o25Prob * 0.05 : 0)).toFixed(2)
@@ -668,6 +745,7 @@ MATRIX_LAB_HTML = """<!doctype html>
         matrix_index: matrixIndex,
         overround_pct: overroundPct,
         o25_prob: o25Prob,
+        goals_gate: goalsGate,
         lab_score: goalScreen,
       };
     }
@@ -823,21 +901,49 @@ MATRIX_LAB_HTML = """<!doctype html>
       }
       showError("");
       const pool = activeLab === "B" ? "b" : "a";
-      const leagues = [...new Set(st.rows.map((r) => String(r.league_name || "").trim()).filter(Boolean))];
+      const refresh = bypassCacheEl.checked ? "&refresh=1" : "";
+      const pairs = [...new Map(
+        st.rows.map((r) => {
+          const lg = String(r.league_name || "").trim();
+          const ct = String(r.country || "").trim();
+          return [`${ct}::${lg}`, { league: lg, country: ct }];
+        })
+      ).values()].filter((p) => p.league);
       const minScoreCutoff = Number(document.getElementById("minScore").value || 0);
       let matchedCount = 0;
+      let skippedLeagues = 0;
+      let lastError = "";
 
-      setSummary(`[Lab ${activeLab}] Fetching live odds (${pool.toUpperCase()} key) for ${leagues.length} league(s)...`);
+      setSummary(`[Lab ${activeLab}] Fetching live odds (${pool.toUpperCase()} key) for ${pairs.length} league(s)...`);
 
-      for (const lg of leagues) {
-        const res = await fetch(`/api/matrix-lab/odds?league=${encodeURIComponent(lg)}&pool=${pool}`);
-        if (!res.ok) continue;
+      for (const p of pairs) {
+        const res = await fetch(
+          `/api/matrix-lab/odds?league=${encodeURIComponent(p.league)}&country=${encodeURIComponent(p.country)}&pool=${pool}${refresh}`
+        );
+        if (!res.ok) {
+          skippedLeagues += 1;
+          try {
+            const errPayload = await res.json();
+            lastError = String(errPayload.error || res.status);
+          } catch {
+            lastError = `HTTP ${res.status}`;
+          }
+          continue;
+        }
         const payload = await res.json();
         const events = payload.events || [];
-        if (!events.length) continue;
+        if (!events.length) {
+          skippedLeagues += 1;
+          continue;
+        }
 
         for (const row of st.rows) {
-          if (String(row.league_name || "").trim() !== lg) continue;
+          if (
+            String(row.league_name || "").trim() !== p.league ||
+            String(row.country || "").trim() !== p.country
+          ) {
+            continue;
+          }
           const ev = matchEventToRow(row, events);
           if (!ev || !(ev.o1 > 1 && ev.ox > 1 && ev.o2 > 1)) continue;
           const metrics = computeOddsVariance(ev.o1, ev.ox, ev.o2, ev.o25);
@@ -845,16 +951,19 @@ MATRIX_LAB_HTML = """<!doctype html>
             ft_pick: metrics.o25_prob !== null
               ? `O2.5 ~${metrics.o25_prob}% | Var ${metrics.odds_var}`
               : `Var ${metrics.odds_var} (vig ${metrics.overround_pct}%)`,
-            passes_threshold: Number(metrics.lab_score) >= minScoreCutoff,
+            passes_threshold: Number(metrics.lab_score) >= minScoreCutoff && metrics.goals_gate,
           });
           matchedCount += 1;
         }
       }
 
-      st.rows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
+      st.rows.sort((a, b) => (Number(b.passes_threshold) - Number(a.passes_threshold)) || (Number(b.lab_score) - Number(a.lab_score)));
       syncOddsDropdown();
       renderRows();
-      setSummary(`[Lab ${activeLab}] Live odds matched: ${matchedCount} / ${st.rows.length} fixtures (re-sorted by variance lab_score).`);
+      if (matchedCount === 0 && lastError) {
+        showError(`Odds API error (${pool.toUpperCase()}): ${lastError}`);
+      }
+      setSummary(`[Lab ${activeLab}] Live odds matched: ${matchedCount} / ${st.rows.length} fixtures | Skipped/empty leagues: ${skippedLeagues}.`);
     });
 
     applyOddsBtn.addEventListener("click", () => {
@@ -877,9 +986,9 @@ MATRIX_LAB_HTML = """<!doctype html>
         ft_pick: metrics.o25_prob !== null
           ? `O2.5 ~${metrics.o25_prob}% | Var ${metrics.odds_var}`
           : `Var ${metrics.odds_var} (vig ${metrics.overround_pct}%)`,
-        passes_threshold: Number(metrics.lab_score) >= minScoreCutoff,
+        passes_threshold: Number(metrics.lab_score) >= minScoreCutoff && metrics.goals_gate,
       });
-      st.rows.sort((a, b) => Number(b.lab_score) - Number(a.lab_score));
+      st.rows.sort((a, b) => (Number(b.passes_threshold) - Number(a.passes_threshold)) || (Number(b.lab_score) - Number(a.lab_score)));
       syncOddsDropdown();
       renderRows();
     });
@@ -945,8 +1054,9 @@ MATRIX_LAB_HTML = """<!doctype html>
 
     fetchLfaBtn.addEventListener("click", async () => {
       showError("");
+      const refresh = bypassCacheEl.checked ? "&refresh=1" : "";
       setSummary("Fetching matches from Live-Football API...");
-      const res = await fetch("/api/matrix-lab/live-football/csv?days_ahead=2");
+      const res = await fetch(`/api/matrix-lab/live-football/csv?days_ahead=2${refresh}`);
       if (!res.ok) {
         setSummary("");
         showError(await res.text());
@@ -987,6 +1097,21 @@ def _resolve_odds_api_key(pool: str) -> str:
         if key_b:
             return key_b
     return os.getenv("THE_ODDS_API_KEY", "").strip()
+
+
+def _resolve_sport_key(league: str, country: str = "") -> str | None:
+    cleaned_league = re.sub(r"\s+", " ", (league or "").strip().lower())
+    cleaned_country = re.sub(r"\s+", " ", (country or "").strip().lower())
+
+    if not cleaned_league:
+        return None
+    if any(marker in cleaned_league for marker in UNSUPPORTED_LEAGUE_MARKERS):
+        return None
+    if (cleaned_country, cleaned_league) in COUNTRY_LEAGUE_TO_SPORT_KEY:
+        return COUNTRY_LEAGUE_TO_SPORT_KEY[(cleaned_country, cleaned_league)]
+    if cleaned_league in LEAGUE_TO_SPORT_KEY:
+        return LEAGUE_TO_SPORT_KEY[cleaned_league]
+    return cleaned_league.replace(" ", "_")
 
 
 def _fetch_odds_api_json(sport_key: str, api_key: str) -> tuple[int, list[dict] | str]:
@@ -1206,6 +1331,7 @@ def get_football_charts_csv(days_ahead: int = Query(default=3, ge=1, le=14)):
 @router.get("/api/matrix-lab/odds")
 def get_live_odds(
     league: str = Query(...),
+    country: str = Query(default=""),
     pool: str = Query(default="a"),
     refresh: bool = Query(default=False),
 ):
@@ -1216,8 +1342,10 @@ def get_live_odds(
             status_code=400,
         )
 
-    cleaned = re.sub(r"\s+", " ", league.strip().lower())
-    sport_key = LEAGUE_TO_SPORT_KEY.get(cleaned, cleaned.replace(" ", "_"))
+    sport_key = _resolve_sport_key(league, country)
+    if not sport_key:
+        return {"cached": False, "pool": pool, "sport_key": None, "skipped": True, "events": []}
+
     cache_key = f"{(pool or 'a').strip().lower()}:{sport_key}"
     now = time.time()
 
