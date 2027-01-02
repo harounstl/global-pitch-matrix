@@ -1,10 +1,10 @@
-import csv
 import os
 from collections import defaultdict
 import psycopg
 
 CSV_PATH = os.getenv("LEDGER_CSV", "pitch_matrix_ledger.csv")
-DATABASE_URL = os.environ["DATABASE_URL"]
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_SCHEMA = os.getenv("DB_SCHEMA", "pitch_matrix").strip() or "pitch_matrix"
 
 MIN_FT_MATCHES = int(os.getenv("MIN_FT_MATCHES", "2"))
 MIN_AVG_GOALS = float(os.getenv("MIN_AVG_GOALS", "1.2"))
@@ -47,14 +47,9 @@ def _build_rows_from_stats(stats_iter) -> list[tuple]:
         tier = _classify_tier(avg_ft)
         if not tier:
             continue
-
         avg_h1 = round(s["h1_goal_sum"] / s["h1_count"], 2) if s["h1_count"] > 0 else None
         rows.append((
-            country,
-            league_name,
-            n,
-            avg_ft,
-            avg_h1,
+            country, league_name, n, avg_ft, avg_h1,
             round(100.0 * s["over_25_count"] / n, 1),
             round(100.0 * s["h1_wins"] / n, 1),
             round(100.0 * s["ft_wins"] / n, 1),
@@ -63,60 +58,11 @@ def _build_rows_from_stats(stats_iter) -> list[tuple]:
     return rows
 
 
-def build_rows_from_csv(csv_path: str = CSV_PATH) -> list[tuple]:
-    buckets = defaultdict(lambda: {
-        "ft_matches": 0,
-        "ft_goal_sum": 0.0,
-        "h1_goal_sum": 0.0,
-        "h1_count": 0,
-        "over_25_count": 0,
-        "h1_wins": 0,
-        "ft_wins": 0,
-    })
-
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            if (row.get("status_short") or "").strip() != "FT":
-                continue
-            raw_ft = (row.get("actual_ft_total") or "").strip()
-            if not raw_ft:
-                continue
-            try:
-                ft_total = float(raw_ft)
-            except ValueError:
-                continue
-
-            country = (row.get("country") or "").strip()
-            league = (row.get("league_name") or "").strip()
-            b = buckets[(country, league)]
-            b["ft_matches"] += 1
-            b["ft_goal_sum"] += ft_total
-            if ft_total > 2.5:
-                b["over_25_count"] += 1
-
-            raw_h1 = (row.get("actual_h1_total") or "").strip()
-            if raw_h1:
-                try:
-                    b["h1_goal_sum"] += float(raw_h1)
-                    b["h1_count"] += 1
-                except ValueError:
-                    pass
-
-            if (row.get("h1_result") or "").strip().upper() == "WIN":
-                b["h1_wins"] += 1
-            if (row.get("ft_result") or "").strip().upper() == "WIN":
-                b["ft_wins"] += 1
-
-    return _build_rows_from_stats(buckets.items())
-
-
 def refresh_qualified_leagues_from_db(conn) -> int:
-    """Recomputes public.qualified_leagues from settled FT rows in Postgres ledger."""
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(f"""
             SELECT
-                country,
-                league_name,
+                country, league_name,
                 COUNT(*)::int AS ft_matches,
                 COALESCE(SUM(actual_ft_total), 0)::double precision AS ft_goal_sum,
                 COALESCE(SUM(actual_h1_total), 0)::double precision AS h1_goal_sum,
@@ -124,43 +70,22 @@ def refresh_qualified_leagues_from_db(conn) -> int:
                 SUM(CASE WHEN actual_ft_total > 2.5 THEN 1 ELSE 0 END)::int AS over_25_count,
                 SUM(CASE WHEN h1_result = 'WIN' THEN 1 ELSE 0 END)::int AS h1_wins,
                 SUM(CASE WHEN ft_result = 'WIN' THEN 1 ELSE 0 END)::int AS ft_wins
-            FROM public.pitch_matrix_ledger
-            WHERE status_short = 'FT'
-              AND actual_ft_total IS NOT NULL
+            FROM {DB_SCHEMA}.prediction_ledger
+            WHERE status_short = 'FT' AND actual_ft_total IS NOT NULL
             GROUP BY country, league_name
             HAVING COUNT(*) >= %s
         """, (MIN_FT_MATCHES,))
         raw = cur.fetchall()
-
-    buckets = {}
-    for country, league_name, ft_n, ft_sum, h1_sum, h1_cnt, o25, h1_w, ft_w in raw:
-        buckets[(country, league_name)] = {
-            "ft_matches": int(ft_n),
-            "ft_goal_sum": float(ft_sum),
-            "h1_goal_sum": float(h1_sum),
-            "h1_count": int(h1_cnt),
-            "over_25_count": int(o25),
-            "h1_wins": int(h1_w),
-            "ft_wins": int(ft_w),
+    buckets = {
+        (c, l): {
+            "ft_matches": int(n), "ft_goal_sum": float(fs), "h1_goal_sum": float(hs),
+            "h1_count": int(hc), "over_25_count": int(o25), "h1_wins": int(h1w), "ft_wins": int(ftw),
         }
-
+        for c, l, n, fs, hs, hc, o25, h1w, ftw in raw
+    }
     rows = _build_rows_from_stats(buckets.items())
     with conn.cursor() as cur:
         cur.execute("DELETE FROM public.qualified_leagues")
         if rows:
             cur.executemany(UPSERT_SQL, rows)
     return len(rows)
-
-
-def main():
-    rows = build_rows_from_csv(CSV_PATH)
-    with psycopg.connect(DATABASE_URL) as conn:
-        with conn.cursor() as cur:
-            if rows:
-                cur.executemany(UPSERT_SQL, rows)
-        conn.commit()
-    print(f"Upserted {len(rows)} qualified leagues into public.qualified_leagues.")
-
-
-if __name__ == "__main__":
-    main()
