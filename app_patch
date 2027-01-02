@@ -1,0 +1,17 @@
+// Updated Poisson Over/Under helper & overall sort parity
+function poissonOverProb(lam, line) {
+  const l = Math.max(0.05, Number(lam) || 0.05);
+  const kMax = Math.max(0, Math.floor(Number(line)));
+  let term = Math.exp(-l);
+  let cdf = term;
+  for (let k = 1; k <= kMax; k++) {
+    term = (term * l) / k;
+    cdf += term;
+  }
+  return Math.max(1, Math.min(99, Math.round((1 - cdf) * 100)));
+}
+
+function calcOverProb(line, mean, _std) {
+  if (mean === null || mean === undefined || Number.isNaN(Number(mean))) return 50;
+  return poissonOverProb(Number(mean), Number(line));
+}
